@@ -1,0 +1,108 @@
+From c62f3b7874061e36a60b74feaf838097fb84f3e8 Mon Sep 17 00:00:00 2001
+From: c <a@b>
+Date: Mon, 21 Dec 2026 05:31:02 +0000
+Subject: [PATCH 07/12] rs-gore: las puntas sueltas desaparecen y lo grande
+ queda por el hueso (septimo parche)
+
+---
+ src/rendering/hwrenderer/scene/hw_bridge.h   | 22 +++++++++++++++----
+ src/rendering/hwrenderer/scene/hw_wounds.cpp | 23 ++++++++++++++++++--
+ 2 files changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/src/rendering/hwrenderer/scene/hw_bridge.h b/src/rendering/hwrenderer/scene/hw_bridge.h
+index 69aa0425b5..6dabab89d1 100644
+--- a/src/rendering/hwrenderer/scene/hw_bridge.h
++++ b/src/rendering/hwrenderer/scene/hw_bridge.h
+@@ -2,16 +2,20 @@
+ #pragma once
+ #include <cstdint>
+ #include <cstdlib>
++#include <functional>
+ #include <vector>
+ 
+ // opaque: the drawing as painted by id. hole: texels shot clean through (edited here).
+ // Pieces the holes separate from the rest of their part are joined again along the shortest way through
+ // the original art; the texels given back are listed in 'bridge' as 1 (middle) or 2 (side).
++// Pieces 'isTip' calls an extremity (fingers, the end of a hand or foot) are dropped, not joined.
+ // Crumbs smaller than 'crumb' texels are dropped instead. Parts already apart in the art are left alone.
+-inline void RS_BridgeHoles(int w, int h, const std::vector<bool>& opaque, std::vector<bool>& hole, std::vector<uint8_t>& bridge, int crumb = 6)
++inline void RS_BridgeHoles(int w, int h, const std::vector<bool>& opaque, std::vector<bool>& hole, std::vector<uint8_t>& bridge, int crumb = 6,
++	std::function<bool(const std::vector<int>& piece, int partSize)> isTip = nullptr)
+ {
+ 	const int n = w * h;
+ 	bridge.assign(n, 0);
++	std::vector<bool> gone(n, false);	// dropped pieces: no bridge may cross them
+ 	auto around = [&](int i, auto&& fn)
+ 	{
+ 		const int x = i % w, y = i / w;
+@@ -50,7 +54,17 @@ inline void RS_BridgeHoles(int w, int h, const std::vector<bool>& opaque, std::v
+ 			bool other = false;
+ 			for (int t : part) if (label[t] >= 0 && label[t] != main)
+ 			{
+-				if (size[label[t]] < crumb) hole[t] = true;
++				if (size[label[t]] < crumb) { hole[t] = true; gone[t] = true; }
++			}
++			std::vector<bool> judged(size.size(), false);
++			for (int t : part)
++			{
++				const int id = label[t];
++				if (id < 0 || id == main || gone[t] || judged[id]) continue;
++				judged[id] = true;
++				std::vector<int> piece;
++				for (int u : part) if (label[u] == id) piece.push_back(u);
++				if (isTip && isTip(piece, int(part.size()))) for (int u : piece) { hole[u] = true; gone[u] = true; }
+ 				else other = true;
+ 			}
+ 			if (!other) continue;
+@@ -59,9 +73,9 @@ inline void RS_BridgeHoles(int w, int h, const std::vector<bool>& opaque, std::v
+ 			for (size_t k = 0; k < search.size() && !joined; k++)
+ 				around(search[k], [&](int j)
+ 				{
+-					if (joined || !opaque[j] || from[j] >= 0) return;
++					if (joined || !opaque[j] || gone[j] || from[j] >= 0) return;
+ 					from[j] = search[k]; search.push_back(j);
+-					if (label[j] < 0 || label[j] == main || size[label[j]] < crumb) return;
++					if (label[j] < 0 || label[j] == main || hole[j]) return;
+ 					for (int t = from[j]; from[t] != t; t = from[t]) if (hole[t])
+ 					{
+ 						hole[t] = false; bridge[t] = 1;
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+index 6010e9dd0d..8e85d01210 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.cpp
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -507,11 +507,30 @@ public:
+ 			through[at] = mask[at] == 1;
+ 		}
+ 		std::vector<uint8_t> bridge;
+-		RS_BridgeHoles(w, h, drawn, through, bridge);
++		const RSSkel::Skeleton* body = nullptr;
++		for (const Hole& hole : Holes) if (hole.Skel && hole.Skel->w == w && hole.Skel->h == h) body = hole.Skel;
++		// the end of a hand or foot goes; anything bigger stays on by the bone
++		auto isTip = [&](const std::vector<int>& piece, int partSize)
++		{
++			if (!body) return int(piece.size()) * 25 < partSize;
++			if (int(piece.size()) * 100 > partSize * 15) return false;
++			for (int at : piece)
++			{
++				const int bone = body->owner[at];
++				if (bone < RSSkel::SB_FORE0 || (bone > RSSkel::SB_FORE1 && bone < RSSkel::SB_SHIN0)) return false;
++				float along, across;
++				RSSkel::Place(*body, bone, at % w - body->left + 0.5f, body->top - at / w - 0.5f, along, across);
++				if (along < 0.7f) return false;
++			}
++			return true;
++		};
++		RS_BridgeHoles(w, h, drawn, through, bridge, 6, isTip);
+ 		for (size_t at = 0; at < mask.size(); at++)
+ 		{
+ 			if (through[at]) mask[at] = 1;	// crumbs go
+-			else if (bridge[at]) mask[at] = bridge[at] == 1 ? Guts->bone : shadeAt(0.3f);
++			else if (bridge[at])	// bare bone, smeared with blood here and there
++				mask[at] = HashUnit(int(at % w), int(at / w), 0x5au) < 0.25f ? shadeAt(0.45f)
++					: bridge[at] == 1 ? Guts->bone : RSSkel::BoneColour(RSSkel::BONE_EDGE);
+ 		}
+ 
+ 		static const float shade[6] = { 0, 0, 0.02f, 0.45f, 0.82f, 0.22f };
+-- 
+2.56.1.windows.2
+

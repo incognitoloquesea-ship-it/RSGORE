@@ -1,0 +1,326 @@
+From ab3b71056d23308d42a5e412dc5a0ea960f48570 Mon Sep 17 00:00:00 2001
+From: c <a@b>
+Date: Sun, 20 Dec 2026 23:46:43 -0600
+Subject: [PATCH 10/12] rs-gore: corte por la mitad, como DERP (decimo parche)
+
+---
+ src/playsim/actor.h                           |   4 +
+ src/playsim/p_mobj.cpp                        |   1 +
+ src/rendering/hwrenderer/scene/hw_sprites.cpp |   2 +-
+ src/rendering/hwrenderer/scene/hw_wounds.cpp  | 148 ++++++++++++++++--
+ 4 files changed, 145 insertions(+), 10 deletions(-)
+
+diff --git a/src/playsim/actor.h b/src/playsim/actor.h
+index ea4bfa2d8b..490da268a7 100644
+--- a/src/playsim/actor.h
++++ b/src/playsim/actor.h
+@@ -1172,6 +1172,10 @@ public:
+ 	uint8_t			WoundCount = 0;
+ 	uint8_t			GoreTaken = 0;		// shots into the corpse, 10 each
+ 	int				GoreDeathTic = 0;	// map time it was killed
++	uint8_t			GoreCut = 0;		// cut in half: share of each drawing's height kept, 0..255 (0 whole)
++	int				WaistTic = -1;		// pellets taken at the waist in one map tic
++	int				WaistPellets = 0;
++	int				WaistDamage = 0;
+ 	uint32_t			fillcolor;			// Color to draw when STYLE_Shaded
+ 	FTranslationID			Translation;
+ 
+diff --git a/src/playsim/p_mobj.cpp b/src/playsim/p_mobj.cpp
+index ac36a0c6af..e95f70d339 100644
+--- a/src/playsim/p_mobj.cpp
++++ b/src/playsim/p_mobj.cpp
+@@ -225,6 +225,7 @@ void AActor::Serialize(FSerializer &arc)
+ 		A("woundcount", WoundCount)
+ 		A("goretaken", GoreTaken)
+ 		A("goredeathtic", GoreDeathTic)
++		A("gorecut", GoreCut)
+ 		.Array("wounds", Wounds, MAX_WOUNDS)
+ 		.Array("woundtex", WoundTex, MAX_WOUNDS)
+ 		.Array("woundrot", WoundRot, MAX_WOUNDS)
+diff --git a/src/rendering/hwrenderer/scene/hw_sprites.cpp b/src/rendering/hwrenderer/scene/hw_sprites.cpp
+index 93748bc700..fdccaebce7 100644
+--- a/src/rendering/hwrenderer/scene/hw_sprites.cpp
++++ b/src/rendering/hwrenderer/scene/hw_sprites.cpp
+@@ -1068,7 +1068,7 @@ void HWSprite::Process(HWDrawInfo *di, AActor* thing, sector_t * sector, area_t
+ 		}
+ 
+ 		texture = tex;
+-		if (thing->WoundCount > 0 && !isSpriteShadow) texture = HW_GetWoundedTexture(tex, thing, thing->GetSpriteAngle(ang, vp.TicFrac), mirror);	// RS-GORE
++		if ((thing->WoundCount > 0 || thing->GoreCut > 0) && !isSpriteShadow) texture = HW_GetWoundedTexture(tex, thing, thing->GetSpriteAngle(ang, vp.TicFrac), mirror);	// RS-GORE
+ 		if (!texture || !texture->isValid())
+ 			return;
+ 
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+index 0bca688ce6..254d58a7ef 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.cpp
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -390,6 +390,8 @@ public:
+ 	std::vector<Hole> Holes;
+ 	PalEntry Blood;
+ 	const RSSkel::Guts* Guts;
++	float Cut = 0;		// cut in half: share of the height kept
++	int Top = 0;		// rows over the feet of the first row
+ 
+ 	FWoundedTexture(FGameTexture* src, const std::vector<Hole>& holes, PalEntry blood, const RSSkel::Guts* guts) : Source(src), Holes(holes), Blood(blood), Guts(guts)
+ 	{
+@@ -398,6 +400,41 @@ public:
+ 		bTranslucent = src->GetTexture()->GetTranslucency();
+ 	}
+ 
++	// DERP's cutMask (gore_cut.cpp): everything above the cut goes, the cut's face shows the insides
++	void CutAway(uint8_t* px, int w, int h, int pitch)
++	{
++		std::vector<uint8_t> m(size_t(w) * h, 0);	// 1 gone, 2 face, 3 blood rim
++		for (int c = 0; c < w; c++)
++		{
++			const float edge = Cut * Top + 1.6f * (HashUnit(c, 5, 0x3141u) - 0.5f);
++			for (int r = 0; r < h; r++)
++			{
++				if (!px[r * pitch + c * 4 + 3]) continue;
++				const float beyond = Top - (r + 0.5f) - edge;
++				m[size_t(r) * w + c] = beyond > 0 ? 1 : beyond > -2.2f ? 2 : beyond > -3.2f ? 3 : 0;
++			}
++		}
++		int lo = w, hi = -1;
++		for (int r = 0; r < h; r++) for (int c = 0; c < w; c++) if (m[size_t(r) * w + c] == 2) { lo = std::min(lo, c); hi = std::max(hi, c); }
++		const float femur[2] = { lo + 0.3f * (hi - lo), lo + 0.7f * (hi - lo) };
++		auto open = [&](int c, int r) { return c < 0 || r < 0 || c >= w || r >= h || !px[r * pitch + c * 4 + 3] || m[size_t(r) * w + c] == 1; };
++		std::vector<std::pair<uint8_t*, PalEntry>> paint;	// painted after: 'open' reads the art
++		for (int r = 0; r < h; r++) for (int c = 0; c < w; c++)
++		{
++			const int s = m[size_t(r) * w + c];
++			if (s < 2) continue;
++			uint8_t* p = px + r * pitch + c * 4;
++			if (s == 3) paint.push_back({ p, BloodShade(Blood, 0.45f) });
++			else if (open(c - 1, r) || open(c + 1, r)) paint.push_back({ p, BloodShade(Blood, 0.08f) });
++			else if (Guts && open(c, r - 1) && (std::abs(c + 0.5f - femur[0]) < 0.8f || std::abs(c + 0.5f - femur[1]) < 0.8f))
++				paint.push_back({ p, GPalette.BaseColors[Guts->bone] });
++			else paint.push_back({ p, Guts ? GPalette.BaseColors[RSSkel::GutsColour(*Guts, c, r, 0x3141u)] : BloodShade(Blood, 0.3f) });
++		}
++		for (auto& q : paint) { q.first[0] = q.second.b; q.first[1] = q.second.g; q.first[2] = q.second.r; }
++		for (int r = 0; r < h; r++) for (int c = 0; c < w; c++)
++			if (m[size_t(r) * w + c] == 1) memset(px + r * pitch + c * 4, 0, 4);
++	}
++
+ 	FBitmap GetBgraBitmap(const PalEntry* remap, int* trans) override
+ 	{
+ 		FBitmap bmp = Source->GetTexture()->GetBgraBitmap(remap, trans);	// same translation as the plain sprite
+@@ -560,6 +597,7 @@ public:
+ 			p[1] = uint8_t((p[1] * (256 - amount) + colour[state].g * amount) >> 8);
+ 			p[2] = uint8_t((p[2] * (256 - amount) + colour[state].r * amount) >> 8);
+ 		}
++		if (Cut > 0 && Top > 0) CutAway(px, w, h, pitch);
+ 		return bmp;
+ 	}
+ };
+@@ -572,6 +610,7 @@ struct Entry
+ 	uint32_t Blood;
+ 	uint64_t LastUsed;
+ 	const RSSkel::Guts* Guts;
++	int Cut;
+ };
+ 
+ std::vector<Entry> Cache;
+@@ -603,7 +642,7 @@ bool SingleView(AActor* thing)
+ 
+ FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle view, bool mirror)
+ {
+-	if (!thing || !base || thing->WoundCount == 0) return base;
++	if (!thing || !base || (thing->WoundCount == 0 && thing->GoreCut == 0)) return base;
+ 	const Art* dest = GetArt(base);
+ 	if (!dest) return base;
+ 
+@@ -634,12 +673,13 @@ FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle vie
+ 		}
+ 		holes.push_back(hole);
+ 	}
+-	if (holes.empty()) return base;
++	const int cut = thing->GoreCut;
++	if (holes.empty() && !cut) return base;
+ 
+ 	const uint64_t now = screen->FrameTime;
+ 	const RSSkel::Guts* guts = RSSkel::GutsOf(thing);
+ 	for (auto& e : Cache)
+-		if (e.Base == base && e.Blood == thing->BloodColor.d && e.Guts == guts && SameHoles(e.Holes, holes)) { e.LastUsed = now; return e.Wounded; }
++		if (e.Base == base && e.Blood == thing->BloodColor.d && e.Guts == guts && e.Cut == cut && SameHoles(e.Holes, holes)) { e.LastUsed = now; return e.Wounded; }
+ 
+ 	Entry* slot = nullptr;
+ 	if (Cache.size() >= MaxCache)
+@@ -655,9 +695,12 @@ FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle vie
+ 		slot = &Cache.back();
+ 	}
+ 
+-	auto gt = MakeGameTexture(new FWoundedTexture(base, holes, thing->BloodColor, guts), "RSWound", ETextureType::Sprite);
++	auto tex = new FWoundedTexture(base, holes, thing->BloodColor, guts);
++	tex->Cut = cut / 255.f;
++	tex->Top = base->GetTexelTopOffset(0);
++	auto gt = MakeGameTexture(tex, "RSWound", ETextureType::Sprite);
+ 	gt->CopySize(base);
+-	*slot = { base, gt, holes, thing->BloodColor.d, now, guts };
++	*slot = { base, gt, holes, thing->BloodColor.d, now, guts, cut };
+ 	return gt;
+ }
+ 
+@@ -677,6 +720,15 @@ void HW_ClearWoundedTextures()
+ // From a shot to a texel: the same billboard HWSprite::Process builds
+ //==========================================================================
+ 
++static void CountWaist(AActor* thing, double z, int damage)
++{
++	const double share = (z - thing->Z()) / std::max(1., thing->Height);
++	if (thing->health <= 0 || share < 0.35 || share > 0.65) return;
++	if (thing->WaistTic != thing->Level->maptime) { thing->WaistTic = thing->Level->maptime; thing->WaistPellets = 0; thing->WaistDamage = 0; }
++	thing->WaistPellets++;
++	thing->WaistDamage += damage;
++}
++
+ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir, int damage, AActor* shooter)
+ {
+ 	if (!thing || (thing->health <= 0 && !(thing->flags & MF_CORPSE)) || (thing->flags & MF_NOBLOOD)) return false;
+@@ -764,9 +816,11 @@ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir,
+ 		w = (w & ~(63u << 24)) | (uint32_t(clamp(int(std::lround(wider * 4)), 1, 63)) << 24);
+ 		thing->WoundTic[nearest] = now;
+ 		thing->WoundDepth[nearest] = uint8_t(std::min(20, thing->WoundDepth[nearest] + 2));
++		CountWaist(thing, hitpos.Z, damage);
+ 		return true;
+ 	}
+ 	if (index < 0) index = thing->WoundCount++;
++	CountWaist(thing, hitpos.Z, damage);
+ 
+ 	const uint32_t qu = uint32_t(clamp(int(point.u * 4), 0, 4095)), qv = uint32_t(clamp(int(point.v * 4), 0, 4095));
+ 	thing->Wounds[index] = qu | (qv << 12) | (uint32_t(clamp(int(std::lround(radius * 4)), 1, 63)) << 24) | (flip ? WOUND_FLIPPED : 0);
+@@ -824,6 +878,7 @@ AActor* RS_ShootCorpses(AActor* shooter, const DVector3& start, const DVector3&
+ //==========================================================================
+ 
+ CVAR(Int, rs_gore_burst, 1, CVAR_ARCHIVE | CVAR_SERVERINFO)	// 0 off, 1 heavy blows, 2 every monster death (to test)
++CVAR(Int, rs_gore_cut, 1, CVAR_ARCHIVE | CVAR_SERVERINFO)	// 0 off, 1 DERP's rule, 2 every monster death (to test)
+ 
+ namespace
+ {
+@@ -966,7 +1021,7 @@ uint32_t BloodColour(AActor* thing) { return thing->BloodColor.d; }
+ 
+ bool Burst(AActor* thing, AActor* from, float blow)
+ {
+-	if (!thing || (thing->renderflags & RF_INVISIBLE) || thing->picnum.isValid()) return false;
++	if (!thing || (thing->renderflags & RF_INVISIBLE) || thing->picnum.isValid() || thing->GoreCut) return false;
+ 	PClassActor* cls = PClass::FindActor("RSGoreChunk");
+ 	if (!cls) return false;	// the engine's pk3 is older than the exe
+ 
+@@ -1008,6 +1063,7 @@ bool Burst(AActor* thing, AActor* from, float blow)
+ 		if (!bit) continue;
+ 		bit->picnum = c.id;
+ 		bit->Scale = thing->Scale;
++		if (flip) bit->renderflags |= RF_XFLIP;
+ 		bit->Translation = thing->Translation;
+ 		bit->BloodColor = thing->BloodColor;
+ 		bit->args[0] = c.flies ? 0 : 1;	// 1: a small bit, gone in a moment
+@@ -1047,12 +1103,77 @@ bool Burst(AActor* thing, AActor* from, float blow)
+ 
+ bool Gory(AActor* thing)
+ {
+-	return rs_gore_burst > 0 && thing && !thing->player && (thing->flags3 & MF3_ISMONSTER) && !(thing->flags & MF_NOBLOOD);
++	return (rs_gore_burst > 0 || rs_gore_cut > 0) && thing && !thing->player && (thing->flags3 & MF3_ISMONSTER) && !(thing->flags & MF_NOBLOOD);
+ }
+ }
+ 
+ static void ClearChunkArt() { ChunkSets.clear(); }
+ 
++namespace
++{
++const float CutShare = 0.55f;	// DERP cuts at the waist of its rig; here a fixed share of the standing height
++
++// Cuts the monster in two: its own death frames keep the legs, the upper half is thrown off whole
++bool CutInHalf(AActor* thing, AActor* from)
++{
++	PClassActor* cls = PClass::FindActor("RSGoreChunk");
++	if (!cls || thing->picnum.isValid()) return false;
++	FState* state = thing->FindState(NAME_Pain);
++	if (!state || state->sprite <= 0) state = thing->SpawnState;
++	if (!state || state->sprite <= 0 || state->sprite >= int(sprites.Size())) return false;
++	const DAngle bearing = from && from != thing ? DVector2(thing->X() - from->X(), thing->Y() - from->Y()).Angle()
++		: thing->Angles.Yaw + DAngle::fromDeg(180.);
++	bool mirror = false;
++	const DAngle sprangle = thing->GetSpriteAngle(bearing, 1.);
++	const FTextureID patch = sprites[state->sprite].GetSpriteFrame(state->GetFrame(), -1, sprangle, &mirror, !!(thing->renderflags & RF_SPRITEFLIP));
++	if (!patch.isValid()) return false;
++	auto base = TexMan.GetGameTexture(patch, false);
++	const Art* art = GetArt(base);
++	if (!art || art->top < 8) return false;
++	const bool flip = mirror ^ !!(thing->renderflags & RF_XFLIP);
++
++	auto key = std::make_tuple(base, flip, thing->BloodColor.d, -1);
++	auto& set = ChunkSets[key];
++	if (set.empty())
++	{
++		const int rows = std::min(art->h, int(art->top - CutShare * art->top));	// rows above the cut
++		std::vector<uint8_t> mask(size_t(art->w) * std::max(rows, 0), 0);
++		if (rows < 4) return false;
++		for (int r = 0; r < rows; r++) for (int c = 0; c < art->w; c++)
++			if (art->opaque(c, r)) mask[size_t(r) * art->w + c] = r >= rows - 1 ? 2 : r >= rows - 3 ? 3 : 1;
++		char name[24];
++		snprintf(name, sizeof(name), "RSGC%05d", ++ChunkNumber);
++		auto gt = MakeGameTexture(new FChunkTexture(base, 0, 0, art->w, rows, std::move(mask), thing->BloodColor), name, ETextureType::Sprite);
++		const int left = art->left;	// the renderer mirrors the offset itself
++		gt->SetOffsets(left, rows);
++		gt->SetDisplaySize(art->w / base->GetScaleX(), rows / base->GetScaleY());
++		set.push_back({ TexMan.AddGameTexture(gt), 0.f, CutShare * art->top, art->w * rows, true });
++	}
++
++	AActor* half = Spawn(thing->Level, cls, DVector3(thing->X(), thing->Y(), thing->Z() + set[0].z * thing->Scale.Y), NO_REPLACE);
++	if (half)
++	{
++		half->picnum = set[0].id;
++		half->Scale = thing->Scale;
++		if (flip) half->renderflags |= RF_XFLIP;
++		half->Translation = thing->Translation;
++		half->BloodColor = thing->BloodColor;
++		half->Vel = DVector3(bearing.Cos() * 3.5, bearing.Sin() * 3.5, 6.);
++	}
++	thing->GoreCut = uint8_t(CutShare * 255);
++	thing->flags &= ~MF_CORPSE;	// nothing whole to raise, and no further corpse hits
++	const DVector3 waist(thing->X(), thing->Y(), thing->Z() + set[0].z * thing->Scale.Y);
++	for (int i = 0; i < 8; i++)
++	{
++		const DAngle a = DAngle::fromDeg(i * 45.);
++		P_SpawnBlood(waist, a, 40, thing);
++		P_TraceBleed(40, waist, thing, a, DAngle::fromDeg(30.));
++	}
++	S_Sound(thing, CHAN_AUTO, 0, "misc/gibbed", 1, ATTN_NORM);
++	return true;
++}
++}
++
+ void RS_GoreKill(AActor* thing, AActor* inflictor, AActor* source, int damage, int flags)
+ {
+ 	if (!Gory(thing) || thing->health > 0) return;
+@@ -1060,8 +1181,17 @@ void RS_GoreKill(AActor* thing, AActor* inflictor, AActor* source, int damage, i
+ 	thing->GoreTaken = 0;
+ 	if (!(thing->flags & MF_CORPSE) || thing->DamageType == NAME_Ice) return;
+ 	const int health = std::max(1, thing->SpawnHealth());
++	AActor* by = (flags & DMG_EXPLOSION) && inflictor ? inflictor : source;
++	if (rs_gore_cut >= 2 && CutInHalf(thing, by)) return;
+ 	// DERP's goreBurst for monsters without a rig: none has one here yet
+-	if (rs_gore_burst < 2 && damage < 10000 && damage < std::max(health / 2, 80)) return;
++	if (rs_gore_burst < 2 && damage < 10000 && damage < std::max(health / 2, 80))
++	{
++		// DERP's goreHalves with free aim: only hefty monsters, 4 pellets or more at the waist
++		if (rs_gore_cut == 1 && health >= 300 && health < 2000 && thing->WaistTic == thing->Level->maptime
++			&& thing->WaistPellets >= 4 && thing->WaistDamage >= 200) CutInHalf(thing, by);
++		return;
++	}
++	if (rs_gore_burst <= 0) return;
+ 	const float blow = damage >= 10000 ? 2.f : clamp(0.8f + damage / (4.f * health), 1.f, 2.f);
+ 	AActor* from = (flags & DMG_EXPLOSION) && inflictor ? inflictor : source;
+ 	Burst(thing, from, blow);
+@@ -1086,7 +1216,7 @@ void RS_GoreExplosion(AActor* spot, int damage)
+ // DERP's goreShotTraced: a shot counts 10; the corpse bursts once they have done its health (30 to 80)
+ static void CorpseShot(AActor* corpse, AActor* shooter)
+ {
+-	if (!Gory(corpse) || corpse->GoreDeathTic == corpse->Level->maptime) return;
++	if (rs_gore_burst <= 0 || !Gory(corpse) || corpse->GoreDeathTic == corpse->Level->maptime) return;
+ 	corpse->GoreTaken = uint8_t(std::min(250, corpse->GoreTaken + 10));
+ 	if (corpse->GoreTaken >= clamp(corpse->SpawnHealth(), 30, 80)) Burst(corpse, shooter, 1.1f);
+ }
+-- 
+2.56.1.windows.2
+

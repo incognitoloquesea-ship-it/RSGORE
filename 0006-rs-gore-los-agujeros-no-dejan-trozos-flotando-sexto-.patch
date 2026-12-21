@@ -1,0 +1,135 @@
+From aeb824f3b24dd67ac06deb72759f10a523ec707a Mon Sep 17 00:00:00 2001
+From: c <a@b>
+Date: Mon, 21 Dec 2026 05:20:40 +0000
+Subject: [PATCH 06/12] rs-gore: los agujeros no dejan trozos flotando (sexto
+ parche)
+
+---
+ src/rendering/hwrenderer/scene/hw_bridge.h   | 79 ++++++++++++++++++++
+ src/rendering/hwrenderer/scene/hw_wounds.cpp | 17 +++++
+ 2 files changed, 96 insertions(+)
+ create mode 100644 src/rendering/hwrenderer/scene/hw_bridge.h
+
+diff --git a/src/rendering/hwrenderer/scene/hw_bridge.h b/src/rendering/hwrenderer/scene/hw_bridge.h
+new file mode 100644
+index 0000000000..69aa0425b5
+--- /dev/null
++++ b/src/rendering/hwrenderer/scene/hw_bridge.h
+@@ -0,0 +1,79 @@
++// RS-GORE: wounds must not cut a living drawing in two (until real dismemberment exists).
++#pragma once
++#include <cstdint>
++#include <cstdlib>
++#include <vector>
++
++// opaque: the drawing as painted by id. hole: texels shot clean through (edited here).
++// Pieces the holes separate from the rest of their part are joined again along the shortest way through
++// the original art; the texels given back are listed in 'bridge' as 1 (middle) or 2 (side).
++// Crumbs smaller than 'crumb' texels are dropped instead. Parts already apart in the art are left alone.
++inline void RS_BridgeHoles(int w, int h, const std::vector<bool>& opaque, std::vector<bool>& hole, std::vector<uint8_t>& bridge, int crumb = 6)
++{
++	const int n = w * h;
++	bridge.assign(n, 0);
++	auto around = [&](int i, auto&& fn)
++	{
++		const int x = i % w, y = i / w;
++		for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
++		{
++			const int cx = x + dx, cy = y + dy;
++			if ((dx || dy) && cx >= 0 && cy >= 0 && cx < w && cy < h) fn(cy * w + cx);
++		}
++	};
++	auto solid = [&](int i) { return opaque[i] && !hole[i]; };
++	for (;;)
++	{
++		// label what is still standing
++		std::vector<int> label(n, -1), size, queue;
++		for (int i = 0; i < n; i++)
++		{
++			if (!solid(i) || label[i] >= 0) continue;
++			const int id = int(size.size());
++			queue.assign(1, i); label[i] = id;
++			for (size_t k = 0; k < queue.size(); k++)
++				around(queue[k], [&](int j) { if (solid(j) && label[j] < 0) { label[j] = id; queue.push_back(j); } });
++			size.push_back(int(queue.size()));
++		}
++		// walk each original part, find one the holes have split
++		std::vector<bool> seen(n, false);
++		bool joined = false;
++		for (int i = 0; i < n && !joined; i++)
++		{
++			if (!opaque[i] || seen[i]) continue;
++			std::vector<int> part(1, i); seen[i] = true;
++			for (size_t k = 0; k < part.size(); k++)
++				around(part[k], [&](int j) { if (opaque[j] && !seen[j]) { seen[j] = true; part.push_back(j); } });
++			int main = -1;
++			for (int t : part) if (label[t] >= 0 && (main < 0 || size[label[t]] > size[main])) main = label[t];
++			if (main < 0) continue;
++			bool other = false;
++			for (int t : part) if (label[t] >= 0 && label[t] != main)
++			{
++				if (size[label[t]] < crumb) hole[t] = true;
++				else other = true;
++			}
++			if (!other) continue;
++			std::vector<int> from(n, -1), search;
++			for (int t : part) if (label[t] == main) { from[t] = t; search.push_back(t); }
++			for (size_t k = 0; k < search.size() && !joined; k++)
++				around(search[k], [&](int j)
++				{
++					if (joined || !opaque[j] || from[j] >= 0) return;
++					from[j] = search[k]; search.push_back(j);
++					if (label[j] < 0 || label[j] == main || size[label[j]] < crumb) return;
++					for (int t = from[j]; from[t] != t; t = from[t]) if (hole[t])
++					{
++						hole[t] = false; bridge[t] = 1;
++						// two texels thick, so it reads as flesh and bone rather than a hair
++						// across the path: below a sideways step, else to the right
++						const bool sideways = from[t] / w == t / w;
++						const int side = sideways ? t + w : t + 1;
++						if ((sideways ? side < n : (t % w) + 1 < w) && opaque[side] && hole[side]) { hole[side] = false; bridge[side] = 2; }
++					}
++					joined = true;
++				});
++		}
++		if (!joined) return;
++	}
++}
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+index 75d32904e8..6010e9dd0d 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.cpp
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -29,6 +29,7 @@
+ #include "g_levellocals.h"
+ #include "hw_wounds.h"
+ #include "hw_skeleton.h"
++#include "hw_bridge.h"
+ 
+ namespace
+ {
+@@ -497,6 +498,22 @@ public:
+ 				}
+ 		}
+ 
++		// no part may be left hanging in the air
++		std::vector<bool> drawn(size_t(w) * h), through(size_t(w) * h);
++		for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
++		{
++			const size_t at = size_t(y) * w + x;
++			drawn[at] = px[y * pitch + x * 4 + 3] != 0;
++			through[at] = mask[at] == 1;
++		}
++		std::vector<uint8_t> bridge;
++		RS_BridgeHoles(w, h, drawn, through, bridge);
++		for (size_t at = 0; at < mask.size(); at++)
++		{
++			if (through[at]) mask[at] = 1;	// crumbs go
++			else if (bridge[at]) mask[at] = bridge[at] == 1 ? Guts->bone : shadeAt(0.3f);
++		}
++
+ 		static const float shade[6] = { 0, 0, 0.02f, 0.45f, 0.82f, 0.22f };
+ 		PalEntry colour[6];
+ 		for (int i = 2; i <= 5; i++) colour[i] = BloodShade(Blood, shade[i]);
+-- 
+2.56.1.windows.2
+

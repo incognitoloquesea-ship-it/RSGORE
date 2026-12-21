@@ -1,0 +1,115 @@
+From 88dbe33f30697bc0d6842a67983ed7649034b246 Mon Sep 17 00:00:00 2001
+From: c <a@b>
+Date: Mon, 21 Dec 2026 05:34:39 +0000
+Subject: [PATCH 08/12] rs-gore: los cadaveres reciben disparos; vista trasera
+ como DERP (octavo parche)
+
+---
+ src/playsim/p_map.cpp                        | 14 ++++++-
+ src/rendering/hwrenderer/scene/hw_wounds.cpp | 40 ++++++++++++++++++--
+ src/rendering/hwrenderer/scene/hw_wounds.h   |  3 ++
+ 3 files changed, 52 insertions(+), 5 deletions(-)
+
+diff --git a/src/playsim/p_map.cpp b/src/playsim/p_map.cpp
+index 7ab0f380d6..1caa1f7cd9 100644
+--- a/src/playsim/p_map.cpp
++++ b/src/playsim/p_map.cpp
+@@ -4783,8 +4783,18 @@ AActor *P_LineAttack(AActor *t1, DAngle angle, double distance,
+ 	}
+ 
+ 	// Perform the trace.
+-	if (!Trace(tempos, t1->Sector, direction, distance, MF_SHOOTABLE,
+-		ML_BLOCKEVERYTHING | ML_BLOCKHITSCAN, t1, trace, tflags, CheckForActor, &TData))
++	const bool hitSomething = Trace(tempos, t1->Sector, direction, distance, MF_SHOOTABLE,
++		ML_BLOCKEVERYTHING | ML_BLOCKHITSCAN, t1, trace, tflags, CheckForActor, &TData);
++
++	// RS-GORE: corpses on the way take a wound too (the shot goes on through them)
++	if (rs_gore_hitscan && !nointeract && damage > 0)
++	{
++		DVector3 at;
++		AActor* corpse = RS_ShootCorpses(t1, tempos, direction, hitSomething ? trace.Distance : distance, damage, at);
++		if (corpse) P_SpawnBlood(at, angle, damage, corpse);
++	}
++
++	if (!hitSomething)
+ 	{ // hit nothing
+ 		if (!nointeract && puffDefaults && puffDefaults->ActiveSound.isvalid())
+ 		{ // Play miss sound
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+index 8e85d01210..1eb4be935d 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.cpp
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -278,7 +278,8 @@ bool Place(AActor* thing, int i, FGameTexture* base, const Art& dest, int rel, b
+ 			return true;
+ 		}
+ 	}
+-	if (!single && facing < 0.3f) return false;	// the far side of the body
++	// without a skeleton DERP hides a wound only side-on: from behind it shows as the way out
++	if (!single && std::abs(facing) < 0.4f) return false;
+ 
+ 	const bool wasFlipped = !!(w & WOUND_FLIPPED);
+ 
+@@ -669,7 +670,7 @@ void HW_ClearWoundedTextures()
+ 
+ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir, int damage, AActor* shooter)
+ {
+-	if (!thing || thing->health <= 0 || (thing->flags & MF_NOBLOOD)) return false;
++	if (!thing || (thing->health <= 0 && !(thing->flags & MF_CORPSE)) || (thing->flags & MF_NOBLOOD)) return false;
+ 	if (thing->picnum.isValid() || thing->sprite < 0 || thing->sprite >= int(sprites.Size())) return false;
+ 	if ((thing->renderflags & RF_SPRITETYPEMASK) != RF_FACESPRITE) return false;
+ 
+@@ -765,6 +766,39 @@ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir,
+ 	thing->WoundPellets[index] = uint8_t(pellets);
+ 	thing->WoundDepth[index] = uint8_t(depth);
+ 	thing->WoundTex[index] = patch;
+-	thing->WoundRot[index] = uint8_t(rel);
++	// made on a drawing seen alike from every side: it counts as its front
++	thing->WoundRot[index] = uint8_t(SingleView(thing) ? 128 : rel);
+ 	return true;
+ }
++
++//==========================================================================
++// Shots at the dead: corpses don't stop bullets, so they are looked for along the shot's way
++//==========================================================================
++
++AActor* RS_ShootCorpses(AActor* shooter, const DVector3& start, const DVector3& dir, double reach, int damage, DVector3& hit)
++{
++	if (!shooter) return nullptr;
++	const double nx = shooter->Angles.Yaw.Cos(), ny = shooter->Angles.Yaw.Sin();
++	const double along = dir.X * nx + dir.Y * ny;
++	if (std::abs(along) < 1e-4) return nullptr;
++
++	std::vector<std::pair<double, AActor*>> found;
++	auto it = shooter->Level->GetThinkerIterator<AActor>();
++	while (AActor* thing = it.Next())
++	{
++		if (thing == shooter || thing->health > 0 || !(thing->flags & MF_CORPSE) || (thing->flags & MF_NOBLOOD)) continue;
++		// where the shot crosses the corpse's billboard
++		const double t = ((thing->X() - start.X) * nx + (thing->Y() - start.Y) * ny) / along;
++		if (t <= 0 || t > reach + 24) continue;	// a lying drawing reaches a little under the floor
++		const double ox = start.X + dir.X * t - thing->X(), oy = start.Y + dir.Y * t - thing->Y();
++		if (ox * ox + oy * oy > 128 * 128) continue;
++		found.push_back({ t, thing });
++	}
++	std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
++	for (auto& f : found)
++	{
++		const DVector3 at = start + dir * f.first;
++		if (RS_AddHitWound(f.second, at, dir, damage, shooter)) { hit = at; return f.second; }
++	}
++	return nullptr;
++}
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.h b/src/rendering/hwrenderer/scene/hw_wounds.h
+index a3b5e15755..4af5385945 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.h
++++ b/src/rendering/hwrenderer/scene/hw_wounds.h
+@@ -16,3 +16,6 @@ void HW_ClearWoundedTextures();
+ // Makes a wound where a shot (passing through 'hitpos' along 'dir') crosses the actor's sprite.
+ // Returns false when it misses the drawing.
+ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir, int damage, AActor* shooter);
++
++// Wounds the first corpse whose drawing the shot crosses within 'reach'; returns it and where.
++AActor* RS_ShootCorpses(AActor* shooter, const DVector3& start, const DVector3& dir, double reach, int damage, DVector3& hit);
+-- 
+2.56.1.windows.2
+

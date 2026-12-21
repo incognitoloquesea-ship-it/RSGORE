@@ -1,0 +1,100 @@
+From a3f03398a5e4eb7b6f5c7ff923393017719b86a9 Mon Sep 17 00:00:00 2001
+From: claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 02:29:01 +0000
+Subject: [PATCH 03/12] rs-gore: las heridas se quedan en los cadaveres
+ (dibujos sin rotaciones)
+
+---
+ src/rendering/hwrenderer/scene/hw_wounds.cpp | 39 +++++++++++++++++---
+ 1 file changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+index 22cde29142..c688964acd 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.cpp
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -173,7 +173,7 @@ bool SnapOpaque(const Art& a, Point& p, int reach)
+ 
+ std::map<std::tuple<FGameTexture*, FGameTexture*, uint32_t>, Point> Mapped;
+ 
+-bool Place(AActor* thing, int i, FGameTexture* base, const Art& dest, int rel, bool flip, Point& out, float& radius)
++bool Place(AActor* thing, int i, FGameTexture* base, const Art& dest, int rel, bool flip, bool single, Point& out, float& radius)
+ {
+ 	const uint32_t w = thing->Wounds[i];
+ 	radius = ((w >> 24) & 63) / 4.f;
+@@ -184,18 +184,34 @@ bool Place(AActor* thing, int i, FGameTexture* base, const Art& dest, int rel, b
+ 	}
+ 	const Point from = { (w & 4095) / 4.f, ((w >> 12) & 4095) / 4.f };
+ 
+-	int turn = (rel - thing->WoundRot[i]) & 255;
++	// a drawing used for every angle (corpses) is taken as a front view: the wounds on it must not
++	// change or vanish as the viewer walks round it
++	int turn = ((single ? 128 : rel) - thing->WoundRot[i]) & 255;
+ 	if (turn > 127) turn -= 256;
+ 	const float facing = float(std::cos(turn * (2 * M_PI / 256)));
+-	if (facing < 0.3f) return false;	// the far side of the body
++	if (!single && facing < 0.3f) return false;	// the far side of the body
+ 
+ 	auto srcTex = TexMan.GetGameTexture(thing->WoundTex[i], false);
+ 	const Art* source = GetArt(srcTex);
+ 	if (!source) return false;
+ 
+ 	const bool wasFlipped = !!(w & WOUND_FLIPPED);
++
++	if (single && (facing < 0.7f || wasFlipped != flip))
++	{
++		// from the side or the back: same place within the silhouette, mirrored for a back shot (the way out)
++		const Bounds sb = GetBounds(*source), db = GetBounds(dest);
++		if (!sb.any || !db.any) return false;
++		float x = (from.u - sb.left) / (sb.right - sb.left);
++		if (wasFlipped) x = 1 - x;
++		x = 0.5f + (x - 0.5f) * facing;
++		if (flip) x = 1 - x;
++		const float y = (from.v - sb.top) / (sb.bottom - sb.top);
++		out = { db.left + x * (db.right - db.left), db.top + y * (db.bottom - db.top) };
++		return SnapOpaque(dest, out, 10);
++	}
+ 	// matching art only makes sense between drawings seen from the same side, mirrored alike
+-	const bool sameView = std::abs(turn) <= 16 && wasFlipped == flip;
++	const bool sameView = single || (std::abs(turn) <= 16 && wasFlipped == flip);
+ 	if (sameView && srcTex == base) { out = from; return true; }
+ 
+ 	if (sameView)
+@@ -307,6 +323,17 @@ bool SameHoles(const std::vector<Hole>& a, const std::vector<Hole>& b)
+ }
+ 
+ int Turn256(DAngle a) { return int(a.BAMs() >> 24); }
++
++// is the actor's current frame the same drawing from every angle?
++bool SingleView(AActor* thing)
++{
++	if (thing->sprite < 0 || thing->sprite >= int(sprites.Size())) return false;
++	const spritedef_t& def = sprites[thing->sprite];
++	if (thing->frame >= def.numframes) return false;
++	const spriteframe_t& frame = SpriteFrames[def.spriteframes + thing->frame];
++	for (int i = 1; i < 16; i++) if (frame.Texture[i] != frame.Texture[0]) return false;
++	return true;
++}
+ }
+ 
+ //==========================================================================
+@@ -323,7 +350,7 @@ FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle vie
+ 	for (int i = 0; i < std::min<int>(thing->WoundCount, MAX_WOUNDS); i++)
+ 	{
+ 		Point p; float r;
+-		if (!Place(thing, i, base, *dest, rel, flip, p, r)) continue;
++		if (!Place(thing, i, base, *dest, rel, flip, SingleView(thing), p, r)) continue;
+ 		holes.push_back({ int16_t(p.u * 4), int16_t(p.v * 4), int16_t(r * 4) });
+ 	}
+ 	if (holes.empty()) return base;
+@@ -416,7 +443,7 @@ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir,
+ 	for (int i = 0; i < std::min<int>(thing->WoundCount, MAX_WOUNDS); i++)
+ 	{
+ 		Point p; float old;
+-		if ((thing->Wounds[i] & WOUND_FRACTION) || !Place(thing, i, tex, *art, rel, flip, p, old)) continue;
++		if ((thing->Wounds[i] & WOUND_FRACTION) || !Place(thing, i, tex, *art, rel, flip, SingleView(thing), p, old)) continue;
+ 		if (std::hypot(p.u - point.u, p.v - point.v) >= (old + radius) * 0.7f) continue;
+ 		Point middle = { (p.u + point.u) * 0.5f, (p.v + point.v) * 0.5f };
+ 		if (!art->opaque(int(middle.u), int(middle.v))) continue;
+-- 
+2.56.1.windows.2
+

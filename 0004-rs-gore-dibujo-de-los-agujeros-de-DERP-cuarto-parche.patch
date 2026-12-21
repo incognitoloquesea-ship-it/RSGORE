@@ -1,0 +1,375 @@
+From 96b6ebe866d67f43bbc1e19191b30440a7601d6d Mon Sep 17 00:00:00 2001
+From: rs-gore <a@b>
+Date: Mon, 21 Dec 2026 03:42:34 +0000
+Subject: [PATCH 04/12] rs-gore: dibujo de los agujeros de DERP (cuarto parche)
+
+---
+ src/playsim/actor.h                          |   3 +
+ src/playsim/p_mobj.cpp                       |   3 +
+ src/rendering/hwrenderer/scene/hw_wounds.cpp | 206 +++++++++++++------
+ src/scripting/vmthunks_actors.cpp            |   6 +
+ 4 files changed, 154 insertions(+), 64 deletions(-)
+
+diff --git a/src/playsim/actor.h b/src/playsim/actor.h
+index e4dd534a82..1eb2a607de 100644
+--- a/src/playsim/actor.h
++++ b/src/playsim/actor.h
+@@ -1165,6 +1165,9 @@ public:
+ 	uint32_t		Wounds[MAX_WOUNDS] = {};
+ 	FTextureID		WoundTex[MAX_WOUNDS] = {};	// drawing each wound was made on
+ 	uint8_t			WoundRot[MAX_WOUNDS] = {};	// view angle it was made from, relative to the actor
++	uint32_t		WoundSeed[MAX_WOUNDS] = {};	// shape of each hole's torn edge
++	int				WoundTic[MAX_WOUNDS] = {};	// map time of the last hit on it
++	uint8_t			WoundPellets[MAX_WOUNDS] = {};	// pellets of one blast joined in it
+ 	uint8_t			WoundCount = 0;
+ 	uint32_t			fillcolor;			// Color to draw when STYLE_Shaded
+ 	FTranslationID			Translation;
+diff --git a/src/playsim/p_mobj.cpp b/src/playsim/p_mobj.cpp
+index 3918c0d3f8..fd623822d6 100644
+--- a/src/playsim/p_mobj.cpp
++++ b/src/playsim/p_mobj.cpp
+@@ -226,6 +226,9 @@ void AActor::Serialize(FSerializer &arc)
+ 		.Array("wounds", Wounds, MAX_WOUNDS)
+ 		.Array("woundtex", WoundTex, MAX_WOUNDS)
+ 		.Array("woundrot", WoundRot, MAX_WOUNDS)
++		.Array("woundseed", WoundSeed, MAX_WOUNDS)
++		.Array("woundtic", WoundTic, MAX_WOUNDS)
++		.Array("woundpellets", WoundPellets, MAX_WOUNDS)
+ 		A("floorpic", floorpic)
+ 		A("ceilingpic", ceilingpic)
+ 		A("tidtohate", TIDtoHate)
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+index c688964acd..a1d277f0b1 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.cpp
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -25,18 +25,23 @@
+ #include "textures.h"
+ #include "bitmap.h"
+ #include "v_video.h"
++#include "palettecontainer.h"
++#include "g_levellocals.h"
+ #include "hw_wounds.h"
+ 
+ namespace
+ {
+ const uint32_t WOUND_FRACTION = 0x80000000u;
+ const uint32_t WOUND_FLIPPED = 0x40000000u;
+-const float MaxRadius = 4.5f;
++const float MaxRadius = 3.0f;	// DERP's maxRadius
+ 
+ struct Hole
+ {
+ 	int16_t X, Y;	// quarter texels on the drawing being painted
+ 	int16_t R;		// quarter texels
++	uint32_t Seed;
++	uint8_t Pellets;
++	int8_t Dir;		// -1: the mark is seen mirrored
+ };
+ 
+ //==========================================================================
+@@ -231,6 +236,62 @@ bool Place(AActor* thing, int i, FGameTexture* base, const Art& dest, int rel, b
+ 	return SnapOpaque(dest, out, 4);
+ }
+ 
++//==========================================================================
++// DERP's wound marks (woundMark, hash32, hashUnit): 1 hole, 2 dark torn edge,
++// 3 ragged flesh, 4 bright lip texels, 5 stain
++//==========================================================================
++
++uint32_t Hash32(uint32_t x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
++
++float HashUnit(int x, int y, uint32_t seed)
++{
++	return (Hash32(uint32_t(x) * 73856093u ^ uint32_t(y) * 19349663u ^ seed) & 0xffffff) / 16777216.0f;
++}
++
++int WoundMark(float x, float y, float radius, uint32_t seed)
++{
++	const float d = std::hypot(x, y);
++	if (d <= radius) return 1;
++	if (d <= radius + 0.55f) return 2;
++	const float angle = std::atan2(y, x), phase = (seed & 1023u) * float(2 * M_PI / 1024);
++	const float edge = radius + 1.15f + 0.35f * std::sin(3 * angle + phase) + 0.2f * std::sin(7 * angle - phase);
++	const uint32_t cell = Hash32(seed ^ uint32_t(int(std::lround(x))) * 374761393u ^ uint32_t(int(std::lround(y))) * 668265263u);
++	const float grain = (cell & 255u) / 255.0f;
++	if (d <= edge) return y < -0.25f && x < 0.4f && d > edge - 0.7f && grain > 0.35f ? 4 : 3;
++	const int stain = d <= edge + 0.8f && grain > 0.3f ? 5 : 0;
++	const float length = radius + 2.5f + (seed % 3u) * 0.5f;
++	if (y > radius * 0.5f && y < length)
++	{
++		const float progress = (y - radius * 0.5f) / (length - radius * 0.5f);
++		const float middle = (int((seed >> 10) & 3u) - 1.5f) * 0.25f + std::sin(y * 0.8f + phase) * 0.2f;
++		if (std::abs(x - middle) < 0.35f * (1 - progress) + 0.55f) return progress < 0.75f ? 3 : 5;
++	}
++	return stain;
++}
++
++// DERP's blood ramp: 24 steps from (52,4,4) to (150,14,12), each the palette's nearest colour.
++// An actor with its own blood colour gets the same ramp in that colour.
++PalEntry BloodShade(PalEntry own, float shade)
++{
++	const float t = std::lround(shade * 23) / 23.f;
++	float want[3] = { 52 + 98 * t, 4 + 10 * t, 4 + 8 * t };
++	if (own.d != 0)
++	{
++		const float k = (52 + 98 * t) / 150.f;
++		want[0] = own.r * k; want[1] = own.g * k; want[2] = own.b * k;
++	}
++	int best = 0;
++	float nearest = 1e30f;
++	for (int n = 0; n < 256; n++)
++	{
++		const PalEntry c = GPalette.BaseColors[n];
++		const float dr = c.r - want[0], dg = c.g - want[1], db = c.b - want[2];
++		const float d = dr * dr * 2 + dg * dg * 4 + db * db * 3;
++		if (d < nearest) { nearest = d; best = n; }
++	}
++	return GPalette.BaseColors[best];
++}
++
+ //==========================================================================
+ // The painted copy
+ //==========================================================================
+@@ -240,8 +301,9 @@ class FWoundedTexture : public FTexture
+ public:
+ 	FGameTexture* Source;	// the unwounded drawing; lives as long as the texture manager
+ 	std::vector<Hole> Holes;
++	PalEntry Blood;
+ 
+-	FWoundedTexture(FGameTexture* src, const std::vector<Hole>& holes) : Source(src), Holes(holes)
++	FWoundedTexture(FGameTexture* src, const std::vector<Hole>& holes, PalEntry blood) : Source(src), Holes(holes), Blood(blood)
+ 	{
+ 		CopySize(src->GetTexture());
+ 		Masked = true;
+@@ -255,50 +317,46 @@ public:
+ 		uint8_t* px = bmp.GetPixels();
+ 		if (!px || w <= 0 || h <= 0) return bmp;
+ 
+-		auto texel = [&](int x, int y) -> uint8_t*	// B, G, R, A; null outside the body
+-		{
+-			if (x < 0 || y < 0 || x >= w || y >= h) return nullptr;
+-			uint8_t* p = px + y * pitch + x * 4;
+-			return p[3] ? p : nullptr;
+-		};
+-		auto tint = [](uint8_t* p, int b, int g, int r, int amount)
+-		{
+-			p[0] = uint8_t((p[0] * (256 - amount) + b * amount) >> 8);
+-			p[1] = uint8_t((p[1] * (256 - amount) + g * amount) >> 8);
+-			p[2] = uint8_t((p[2] * (256 - amount) + r * amount) >> 8);
+-		};
+-
+-		// blood first, so that a later stain never paints over an earlier hole's rim
++		// DERP's woundHoles for a drawing without a skeleton
++		std::vector<uint8_t> mask(size_t(w) * h, 0);
++		static const uint8_t priority[6] = { 0, 5, 4, 2, 3, 1 };
+ 		for (const Hole& hole : Holes)
+ 		{
+-			const float cx = hole.X / 4.f, cy = hole.Y / 4.f, r = hole.R / 4.f;
+-			const float stain = r + 2.2f;
+-			for (int y = int(cy - stain) - 1; y <= int(cy + stain) + 1; y++)
+-				for (int x = int(cx - stain) - 1; x <= int(cx + stain) + 1; x++)
++			const float cu = hole.X / 4.f, cv = hole.Y / 4.f, radius = hole.R / 4.f;
++			const float lobes = hole.Pellets >= 4 ? 1.45f : 1.f;
++			const int reach = int(std::ceil(radius * lobes + 2.5f)), down = int(std::ceil(radius * lobes + 4));
++			const int c0 = int(std::floor(cu)), r0 = int(std::floor(cv));
++			for (int r = std::max(0, r0 - reach); r <= std::min(h - 1, r0 + down); r++)
++				for (int c = std::max(0, c0 - reach); c <= std::min(w - 1, c0 + reach); c++)
+ 				{
+-					const float d = std::hypot(x + 0.5f - cx, y + 0.5f - cy);
+-					const int noise = (x * 37 + y * 101 + hole.X) & 7;
+-					if (d > stain - noise * 0.2f) continue;
+-					if (uint8_t* p = texel(x, y)) tint(p, 0, 0, 120, 150);
++					uint8_t& state = mask[size_t(r) * w + c];
++					if (!px[r * pitch + c * 4 + 3] || state == 1) continue;
++					float mx = (c + 0.5f - cu) * hole.Dir, my = r + 0.5f - cv;
++					if (hole.Pellets >= 4)	// a rip: lobed and torn, not a round punch
++					{
++						const float a = std::atan2(my, mx), phase = (hole.Seed >> 12 & 1023u) * float(2 * M_PI / 1024);
++						const float lobe = 1 + 0.24f * std::sin(3 * a + phase) + 0.13f * std::sin(5 * a - 2 * phase)
++							+ 0.1f * (HashUnit(c, r, hole.Seed ^ 0x6bu) - 0.5f);
++						mx /= lobe; my /= lobe;
++					}
++					const int mark = WoundMark(mx, my, radius, hole.Seed);
++					if (priority[mark] > priority[state]) state = uint8_t(mark);
+ 				}
+-			// a short drip below
+-			const int length = int(r * 2.5f) + 1 + ((hole.X ^ hole.Y) & 3);
+-			for (int k = 0; k <= length; k++)
+-				if (uint8_t* p = texel(int(cx), int(cy + r) + k)) tint(p, 0, 0, 95, 200 - 120 * k / (length + 1));
+ 		}
+-		for (const Hole& hole : Holes)
++
++		static const float shade[6] = { 0, 0, 0.02f, 0.45f, 0.82f, 0.22f };
++		PalEntry colour[6];
++		for (int i = 2; i <= 5; i++) colour[i] = BloodShade(Blood, shade[i]);
++		for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+ 		{
+-			const float cx = hole.X / 4.f, cy = hole.Y / 4.f, r = hole.R / 4.f;
+-			for (int y = int(cy - r) - 2; y <= int(cy + r) + 2; y++)
+-				for (int x = int(cx - r) - 2; x <= int(cx + r) + 2; x++)
+-				{
+-					uint8_t* p = texel(x, y);
+-					if (!p) continue;
+-					const float wob = 0.35f * (((x * 7 + y * 13 + hole.Y) & 3) - 1.5f);
+-					const float d = std::hypot(x + 0.5f - cx, y + 0.5f - cy);
+-					if (d <= r * 0.75f + wob) p[0] = p[1] = p[2] = p[3] = 0;
+-					else if (d <= r + wob + 0.9f) tint(p, 0, 0, 40, 215);
+-				}
++			const int state = mask[size_t(y) * w + x];
++			if (!state) continue;
++			uint8_t* p = px + y * pitch + x * 4;	// B, G, R, A
++			if (state == 1) { p[0] = p[1] = p[2] = p[3] = 0; continue; }
++			const int amount = state == 5 ? 179 : 256;	// the stain blends 0.7 into the art
++			p[0] = uint8_t((p[0] * (256 - amount) + colour[state].b * amount) >> 8);
++			p[1] = uint8_t((p[1] * (256 - amount) + colour[state].g * amount) >> 8);
++			p[2] = uint8_t((p[2] * (256 - amount) + colour[state].r * amount) >> 8);
+ 		}
+ 		return bmp;
+ 	}
+@@ -309,6 +367,7 @@ struct Entry
+ 	FGameTexture* Base;
+ 	FGameTexture* Wounded;	// owns its FWoundedTexture
+ 	std::vector<Hole> Holes;
++	uint32_t Blood;
+ 	uint64_t LastUsed;
+ };
+ 
+@@ -319,7 +378,7 @@ const uint64_t StaleMs = 500;	// a sprite queued this frame must never lose its
+ bool SameHoles(const std::vector<Hole>& a, const std::vector<Hole>& b)
+ {
+ 	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+-		[](const Hole& x, const Hole& y) { return x.X == y.X && x.Y == y.Y && x.R == y.R; });
++		[](const Hole& x, const Hole& y) { return x.X == y.X && x.Y == y.Y && x.R == y.R && x.Seed == y.Seed && x.Pellets == y.Pellets && x.Dir == y.Dir; });
+ }
+ 
+ int Turn256(DAngle a) { return int(a.BAMs() >> 24); }
+@@ -351,13 +410,18 @@ FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle vie
+ 	{
+ 		Point p; float r;
+ 		if (!Place(thing, i, base, *dest, rel, flip, SingleView(thing), p, r)) continue;
+-		holes.push_back({ int16_t(p.u * 4), int16_t(p.v * 4), int16_t(r * 4) });
++		// the mark turns over with a mirrored drawing, and seen from the far side
++		int turn = ((SingleView(thing) ? 128 : rel) - thing->WoundRot[i]) & 255;
++		if (turn > 127) turn -= 256;
++		int dir = !!(thing->Wounds[i] & WOUND_FLIPPED) != flip ? -1 : 1;
++		if (std::abs(turn) > 64) dir = -dir;
++		holes.push_back({ int16_t(p.u * 4), int16_t(p.v * 4), int16_t(r * 4), thing->WoundSeed[i], thing->WoundPellets[i], int8_t(dir) });
+ 	}
+ 	if (holes.empty()) return base;
+ 
+ 	const uint64_t now = screen->FrameTime;
+ 	for (auto& e : Cache)
+-		if (e.Base == base && SameHoles(e.Holes, holes)) { e.LastUsed = now; return e.Wounded; }
++		if (e.Base == base && e.Blood == thing->BloodColor.d && SameHoles(e.Holes, holes)) { e.LastUsed = now; return e.Wounded; }
+ 
+ 	Entry* slot = nullptr;
+ 	if (Cache.size() >= MaxCache)
+@@ -373,9 +437,9 @@ FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle vie
+ 		slot = &Cache.back();
+ 	}
+ 
+-	auto gt = MakeGameTexture(new FWoundedTexture(base, holes), "RSWound", ETextureType::Sprite);
++	auto gt = MakeGameTexture(new FWoundedTexture(base, holes, thing->BloodColor), "RSWound", ETextureType::Sprite);
+ 	gt->CopySize(base);
+-	*slot = { base, gt, holes, now };
++	*slot = { base, gt, holes, thing->BloodColor.d, now };
+ 	return gt;
+ }
+ 
+@@ -435,40 +499,54 @@ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir,
+ 	Point point = { u * spi.spriteWidth - borderX, v * spi.spriteHeight - borderY };
+ 	if (!SnapOpaque(*art, point, 2)) return false;
+ 
+-	float radius = clamp(0.7f + damage / 14.f, 0.8f, 1.8f) * 1.4f;	// x1.4: the inner 3/4 is the hole
++	// DERP's addWound
++	float radius = clamp(0.7f + damage / 14.f, 0.8f, 1.8f);
+ 	const int rel = Turn256(sprangle);
+-
+-	// a hit on a hole already there widens it instead of taking another place
+-	int index = -1;
++	const int now = thing->Level->maptime;
++	uint32_t seed = Hash32(uint32_t(std::lround(point.u * 16)) * 73856093u ^ uint32_t(std::lround(point.v * 16)) * 19349663u
++		^ uint32_t(now) * 83492791u ^ uint32_t(thing->GetClass()->TypeName.GetIndex()) * 2654435761u);
++	int pellets = 1;
++
++	// a hit on a hole already there joins it; pellets of one blast (this tic) join from further apart
++	int index = -1, nearest = -1;
++	float nearestDistance = 1e9f;
+ 	for (int i = 0; i < std::min<int>(thing->WoundCount, MAX_WOUNDS); i++)
+ 	{
+ 		Point p; float old;
+ 		if ((thing->Wounds[i] & WOUND_FRACTION) || !Place(thing, i, tex, *art, rel, flip, SingleView(thing), p, old)) continue;
+-		if (std::hypot(p.u - point.u, p.v - point.v) >= (old + radius) * 0.7f) continue;
+-		Point middle = { (p.u + point.u) * 0.5f, (p.v + point.v) * 0.5f };
++		const float distance = std::hypot(p.u - point.u, p.v - point.v);
++		if (distance < nearestDistance) { nearestDistance = distance; nearest = i; }
++		const bool volley = thing->WoundTic[i] == now;
++		if (distance >= (old + radius) * (volley ? 1.6f : 0.9f)) continue;
++		const Point middle = { (p.u + point.u) * 0.5f, (p.v + point.v) * 0.5f };
+ 		if (!art->opaque(int(middle.u), int(middle.v))) continue;
+ 		point = middle;
+ 		radius = std::min(MaxRadius, std::sqrt(old * old + radius * radius));
++		seed = thing->WoundSeed[i];
++		if (volley)	// one ragged tear that keeps growing with each pellet
++		{
++			pellets = std::min(255, thing->WoundPellets[i] + 1);
++			radius = std::min(MaxRadius + 0.8f + 0.22f * std::max(0, pellets - 3), std::max(radius, old + 0.35f));
++		}
+ 		index = i;
+ 		break;
+ 	}
+-	if (index < 0)
++	if (index < 0 && thing->WoundCount >= MAX_WOUNDS)	// full: the nearest one widens
+ 	{
+-		if (thing->WoundCount >= MAX_WOUNDS)	// the oldest goes
+-		{
+-			for (int i = 1; i < MAX_WOUNDS; i++)
+-			{
+-				thing->Wounds[i - 1] = thing->Wounds[i];
+-				thing->WoundTex[i - 1] = thing->WoundTex[i];
+-				thing->WoundRot[i - 1] = thing->WoundRot[i];
+-			}
+-			thing->WoundCount = MAX_WOUNDS - 1;
+-		}
+-		index = thing->WoundCount++;
++		if (nearest < 0) return false;
++		uint32_t& w = thing->Wounds[nearest];
++		const float wider = std::min(MaxRadius, ((w >> 24) & 63) / 4.f + 0.3f);
++		w = (w & ~(63u << 24)) | (uint32_t(clamp(int(std::lround(wider * 4)), 1, 63)) << 24);
++		thing->WoundTic[nearest] = now;
++		return true;
+ 	}
++	if (index < 0) index = thing->WoundCount++;
+ 
+ 	const uint32_t qu = uint32_t(clamp(int(point.u * 4), 0, 4095)), qv = uint32_t(clamp(int(point.v * 4), 0, 4095));
+-	thing->Wounds[index] = qu | (qv << 12) | (uint32_t(clamp(int(radius * 4), 1, 63)) << 24) | (flip ? WOUND_FLIPPED : 0);
++	thing->Wounds[index] = qu | (qv << 12) | (uint32_t(clamp(int(std::lround(radius * 4)), 1, 63)) << 24) | (flip ? WOUND_FLIPPED : 0);
++	thing->WoundSeed[index] = seed;
++	thing->WoundTic[index] = now;
++	thing->WoundPellets[index] = uint8_t(pellets);
+ 	thing->WoundTex[index] = patch;
+ 	thing->WoundRot[index] = uint8_t(rel);
+ 	return true;
+diff --git a/src/scripting/vmthunks_actors.cpp b/src/scripting/vmthunks_actors.cpp
+index b4fc48aef4..4460ce7752 100644
+--- a/src/scripting/vmthunks_actors.cpp
++++ b/src/scripting/vmthunks_actors.cpp
+@@ -1742,9 +1742,15 @@ static void AddWound(AActor* self, double u, double v, int radius)
+ 			self->Wounds[i - 1] = self->Wounds[i];
+ 			self->WoundTex[i - 1] = self->WoundTex[i];
+ 			self->WoundRot[i - 1] = self->WoundRot[i];
++			self->WoundSeed[i - 1] = self->WoundSeed[i];
++			self->WoundTic[i - 1] = self->WoundTic[i];
++			self->WoundPellets[i - 1] = self->WoundPellets[i];
+ 		}
+ 		self->WoundCount = MAX_WOUNDS - 1;
+ 	}
++	self->WoundSeed[self->WoundCount] = w * 2654435761u;
++	self->WoundTic[self->WoundCount] = -1;
++	self->WoundPellets[self->WoundCount] = 1;
+ 	self->Wounds[self->WoundCount++] = w;
+ }
+ 
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,698 @@
+From 89ea60541b6a76955e86e0b4c9c3000ff0998840 Mon Sep 17 00:00:00 2001
+From: claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 02:15:04 +0000
+Subject: [PATCH 02/12] rs-gore: las heridas siguen la pose y nacen de impactos
+ reales (segundo parche)
+
+---
+ src/playsim/actor.h                           |   4 +-
+ src/playsim/p_map.cpp                         |   8 +
+ src/playsim/p_mobj.cpp                        |   2 +
+ src/rendering/hwrenderer/scene/hw_sprites.cpp |   2 +-
+ src/rendering/hwrenderer/scene/hw_wounds.cpp  | 433 +++++++++++++++---
+ src/rendering/hwrenderer/scene/hw_wounds.h    |  17 +-
+ src/scripting/vmthunks_actors.cpp             |  31 +-
+ wadsrc/static/zscript/actors/actor.zs         |   1 +
+ 8 files changed, 430 insertions(+), 68 deletions(-)
+
+diff --git a/src/playsim/actor.h b/src/playsim/actor.h
+index 4e0a0a358a..e4dd534a82 100644
+--- a/src/playsim/actor.h
++++ b/src/playsim/actor.h
+@@ -1161,8 +1161,10 @@ public:
+ 	uint8_t			fountaincolor;		// Split out of 'effect' to have easier access.
+ 	FRenderStyle	RenderStyle;		// Style to draw this actor with
+ 	FTextureID		picnum;				// Draw this instead of sprite if valid
+-	// RS-GORE: bullet wounds punched into the sprite. Each: u (bits 0-7), v (8-15), radius in texels (16-23).
++	// RS-GORE: bullet wounds punched into the sprite (packing: see hw_wounds.cpp).
+ 	uint32_t		Wounds[MAX_WOUNDS] = {};
++	FTextureID		WoundTex[MAX_WOUNDS] = {};	// drawing each wound was made on
++	uint8_t			WoundRot[MAX_WOUNDS] = {};	// view angle it was made from, relative to the actor
+ 	uint8_t			WoundCount = 0;
+ 	uint32_t			fillcolor;			// Color to draw when STYLE_Shaded
+ 	FTranslationID			Translation;
+diff --git a/src/playsim/p_map.cpp b/src/playsim/p_map.cpp
+index 1f3d7a3191..7ab0f380d6 100644
+--- a/src/playsim/p_map.cpp
++++ b/src/playsim/p_map.cpp
+@@ -29,6 +29,7 @@
+ #include <math.h>
+ #include <stdlib.h>
+ 
++#include "hwrenderer/scene/hw_wounds.h"	// RS-GORE
+ #include "a_sharedglobal.h"
+ #include "actorinlines.h"
+ #include "c_cvars.h"
+@@ -63,6 +64,7 @@
+ // State.
+ 
+ CVAR(Bool, cl_bloodsplats, true, CVAR_ARCHIVE)
++CVAR(Bool, rs_gore_hitscan, true, CVAR_ARCHIVE | CVAR_SERVERINFO)	// RS-GORE: vanilla-style hitscans leave wounds
+ CVAR(Int, sv_smartaim, 0, CVAR_ARCHIVE | CVAR_SERVERINFO)
+ CVAR(Bool, cl_doautoaim, false, CVAR_ARCHIVE)
+ CVAR(Bool, sv_autocompat, true, CVAR_ARCHIVE | CVAR_GLOBALCONFIG | CVAR_SERVERINFO)
+@@ -4907,6 +4909,12 @@ AActor *P_LineAttack(AActor *t1, DAngle angle, double distance,
+ 				return puff;
+ 			}
+ 
++			// RS-GORE: before the damage, while the actor still shows the drawing that was hit.
++			if (rs_gore_hitscan && damage > 0 && !(trace.Actor->flags2 & (MF2_INVULNERABLE | MF2_DORMANT)))
++			{
++				RS_AddHitWound(trace.Actor, trace.HitPos, trace.HitVector, damage, t1);
++			}
++
+ 			// Allow puffs to inflict poison damage, so that hitscans can poison, too.
+ 			if (puffDefaults != NULL && puffDefaults->PoisonDamage > 0 && puffDefaults->PoisonDuration != INT_MIN)
+ 			{
+diff --git a/src/playsim/p_mobj.cpp b/src/playsim/p_mobj.cpp
+index bc2630c421..3918c0d3f8 100644
+--- a/src/playsim/p_mobj.cpp
++++ b/src/playsim/p_mobj.cpp
+@@ -224,6 +224,8 @@ void AActor::Serialize(FSerializer &arc)
+ 		A("picnum", picnum)
+ 		A("woundcount", WoundCount)
+ 		.Array("wounds", Wounds, MAX_WOUNDS)
++		.Array("woundtex", WoundTex, MAX_WOUNDS)
++		.Array("woundrot", WoundRot, MAX_WOUNDS)
+ 		A("floorpic", floorpic)
+ 		A("ceilingpic", ceilingpic)
+ 		A("tidtohate", TIDtoHate)
+diff --git a/src/rendering/hwrenderer/scene/hw_sprites.cpp b/src/rendering/hwrenderer/scene/hw_sprites.cpp
+index e026746fc3..93748bc700 100644
+--- a/src/rendering/hwrenderer/scene/hw_sprites.cpp
++++ b/src/rendering/hwrenderer/scene/hw_sprites.cpp
+@@ -1068,7 +1068,7 @@ void HWSprite::Process(HWDrawInfo *di, AActor* thing, sector_t * sector, area_t
+ 		}
+ 
+ 		texture = tex;
+-		if (thing->WoundCount > 0 && !isSpriteShadow) texture = HW_GetWoundedTexture(tex, thing);	// RS-GORE
++		if (thing->WoundCount > 0 && !isSpriteShadow) texture = HW_GetWoundedTexture(tex, thing, thing->GetSpriteAngle(ang, vp.TicFrac), mirror);	// RS-GORE
+ 		if (!texture || !texture->isValid())
+ 			return;
+ 
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+index 88ee820833..22cde29142 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.cpp
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -1,35 +1,232 @@
+ // RS-GORE: bullet wounds punched into a living actor's sprite (after DERP's wounds.cpp).
+-// GPL-3.0. Design after DERP, https://github.com/robongrui/derp
++// GPL-3.0. Design and frame matching after DERP, https://github.com/robongrui/derp
+ //
+-// An actor keeps up to MAX_WOUNDS packed wounds (u, v in 0..255 over the sprite image, radius in texels).
+-// At draw time the sprite's texture is replaced by a copy with those texels made transparent and a dark
+-// rim round them. Copies are cached by (base texture, wounds), so actors with the same wounds share one.
++// A wound remembers the texel it was made at and the drawing it was made on. On any other frame it is
++// found again by matching a 5x5 patch of art (doom_wounds::map in DERP's wound_attachment.h), always
++// from the original frame so that errors do not pile up.
++//
++// Wounds[i]: u (bits 0-11) and v (12-23) in quarter texels, radius (24-29) in quarter texels,
++//            bit 30 = the drawing was mirrored on screen, bit 31 = "fractional" wound (AddWound): u, v are 0..4095 over the image, tied to no frame.
++// WoundTex[i]: the drawing it was made on. WoundRot[i]: view angle relative to the actor, 256 = full turn.
+ 
+-#include <vector>
++#include <algorithm>
+ #include <cmath>
++#include <limits>
++#include <map>
++#include <tuple>
++#include <unordered_map>
++#include <vector>
+ #include "actor.h"
+-#include "v_video.h"
+-#include "textures.h"
++#include "r_defs.h"
++#include "r_state.h"
++#include "r_data/sprites.h"
++#include "texturemanager.h"
+ #include "gametexture.h"
++#include "textures.h"
+ #include "bitmap.h"
++#include "v_video.h"
+ #include "hw_wounds.h"
+ 
+ namespace
+ {
+-inline uint32_t WoundU(uint32_t w) { return w & 255; }
+-inline uint32_t WoundV(uint32_t w) { return (w >> 8) & 255; }
+-inline uint32_t WoundR(uint32_t w) { return (w >> 16) & 255; }
++const uint32_t WOUND_FRACTION = 0x80000000u;
++const uint32_t WOUND_FLIPPED = 0x40000000u;
++const float MaxRadius = 4.5f;
++
++struct Hole
++{
++	int16_t X, Y;	// quarter texels on the drawing being painted
++	int16_t R;		// quarter texels
++};
++
++//==========================================================================
++// Pixels of the drawings, read once (BGRA, untranslated: only used to aim and match)
++//==========================================================================
++
++struct Art
++{
++	int w = 0, h = 0, left = 0, top = 0;
++	std::vector<uint8_t> px;
++
++	bool opaque(int x, int y) const { return x >= 0 && y >= 0 && x < w && y < h && px[(size_t(y) * w + x) * 4 + 3] != 0; }
++	const uint8_t* at(int x, int y) const { return &px[(size_t(y) * w + x) * 4]; }
++};
++
++std::unordered_map<FGameTexture*, Art> Arts;
++
++const Art* GetArt(FGameTexture* gt)
++{
++	if (!gt || !gt->isValid()) return nullptr;
++	auto found = Arts.find(gt);
++	if (found != Arts.end()) return &found->second;
++
++	FBitmap bmp = gt->GetTexture()->GetBgraBitmap(nullptr, nullptr);
++	if (!bmp.GetPixels() || bmp.GetWidth() <= 0 || bmp.GetHeight() <= 0) return nullptr;
++	Art& a = Arts[gt];
++	a.w = bmp.GetWidth();
++	a.h = bmp.GetHeight();
++	a.left = gt->GetTexelLeftOffset(0);
++	a.top = gt->GetTexelTopOffset(0);
++	a.px.resize(size_t(a.w) * a.h * 4);
++	for (int y = 0; y < a.h; y++) memcpy(&a.px[size_t(y) * a.w * 4], bmp.GetPixels() + y * bmp.GetPitch(), size_t(a.w) * 4);
++	return &a;
++}
++
++//==========================================================================
++// Frame to frame matching: port of doom_wounds::map (true colour instead of palette indices)
++//==========================================================================
++
++struct Point { float u, v; };
++struct Bounds { int left, top, right, bottom; bool any; };
++
++Bounds GetBounds(const Art& f)
++{
++	Bounds b = { f.w, f.h, 0, 0, false };
++	for (int y = 0; y < f.h; y++) for (int x = 0; x < f.w; x++) if (f.opaque(x, y))
++	{
++		b.left = std::min(b.left, x); b.right = std::max(b.right, x + 1);
++		b.top = std::min(b.top, y); b.bottom = std::max(b.bottom, y + 1); b.any = true;
++	}
++	return b;
++}
++
++bool Row(const Art& f, int y, int& left, int& right)
++{
++	left = f.w; right = 0;
++	for (int x = 0; x < f.w; x++) if (f.opaque(x, y)) { left = std::min(left, x); right = x + 1; }
++	return left < right;
++}
++
++float ColourDifference(const uint8_t* a, const uint8_t* b)
++{
++	const int d = (abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])) / 3;
++	return d < 6 ? 0.f : 0.45f + std::min(64, d) / 128.f;
++}
++
++float PatchCost(const Art& s, const Art& d, int sx, int sy, int dx, int dy)
++{
++	float cost = 0, weight = 0;
++	for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++)
++	{
++		const bool a = s.opaque(sx + x, sy + y), b = d.opaque(dx + x, dy + y);
++		if (!a && !b) continue;
++		const float w = x == 0 && y == 0 ? 3.f : 1.f;
++		weight += w;
++		cost += a != b ? w * 1.5f : w * ColourDifference(s.at(sx + x, sy + y), d.at(dx + x, dy + y));
++	}
++	return weight > 0 ? cost / weight : 1.5f;
++}
++
++Point MapPoint(const Art& source, const Art& dest, Point point)
++{
++	Point estimate = { point.u + dest.left - source.left, point.v + dest.top - source.top };
++	const Bounds sb = GetBounds(source), db = GetBounds(dest);
++	if (!sb.any || !db.any) return estimate;
++	const int sx = int(std::floor(point.u)), sy = int(std::floor(point.v));
++	if (!source.opaque(sx, sy)) return estimate;
++
++	// silhouette height follows bobbing and crouching, the span of a row follows sway
++	const float height = float(db.bottom - db.top) / (sb.bottom - sb.top);
++	estimate.v = db.top + (point.v - sb.top) * height;
++	int sl, sr, dl, dr;
++	if (Row(source, sy, sl, sr) && Row(dest, clamp(int(std::floor(estimate.v)), db.top, db.bottom - 1), dl, dr))
++		estimate.u = dl + (point.u - sl) * (dr - dl) / (sr - sl);
++	else
++		estimate.u = db.left + (point.u - sb.left) * (db.right - db.left) / (sb.right - sb.left);
++
++	const int rx = clamp(int(std::ceil(std::max(source.w, dest.w) * 0.24f)), 6, 24);
++	const int ry = clamp(int(std::ceil(std::max(source.h, dest.h) * 0.18f)), 5, 20);
++	const int cx = int(std::floor(estimate.u)), cy = int(std::floor(estimate.v));
++	float best = std::numeric_limits<float>::max();
++	int bx = -1, by = -1;
++	for (int y = std::max(db.top, cy - ry); y <= std::min(db.bottom - 1, cy + ry); y++)
++		for (int x = std::max(db.left, cx - rx); x <= std::min(db.right - 1, cx + rx); x++)
++		{
++			if (!dest.opaque(x, y)) continue;
++			const float dx = float(x - cx) / rx, dy = float(y - cy) / ry;
++			const float cost = PatchCost(source, dest, sx, sy, x, y) + 0.12f * (dx * dx + dy * dy);
++			if (cost < best) { best = cost; bx = x; by = y; }
++		}
++	if (bx < 0) return estimate;
++	return { bx + (point.u - sx), by + (point.v - sy) };
++}
++
++// the nearest opaque texel within 'reach' texels
++bool SnapOpaque(const Art& a, Point& p, int reach)
++{
++	const int cx = int(std::floor(p.u)), cy = int(std::floor(p.v));
++	if (a.opaque(cx, cy)) return true;
++	int best = INT_MAX, bx = 0, by = 0;
++	for (int y = cy - reach; y <= cy + reach; y++) for (int x = cx - reach; x <= cx + reach; x++)
++	{
++		const int d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
++		if (d < best && a.opaque(x, y)) { best = d; bx = x; by = y; }
++	}
++	if (best == INT_MAX) return false;
++	p = { bx + 0.5f, by + 0.5f };
++	return true;
++}
++
++//==========================================================================
++// Where wound i lies on 'base', seen from 'rel' (view angle relative to the actor, 0..255)
++//==========================================================================
++
++std::map<std::tuple<FGameTexture*, FGameTexture*, uint32_t>, Point> Mapped;
++
++bool Place(AActor* thing, int i, FGameTexture* base, const Art& dest, int rel, bool flip, Point& out, float& radius)
++{
++	const uint32_t w = thing->Wounds[i];
++	radius = ((w >> 24) & 63) / 4.f;
++	if (w & WOUND_FRACTION)
++	{
++		out = { (w & 4095) / 4096.f * dest.w, ((w >> 12) & 4095) / 4096.f * dest.h };
++		return true;
++	}
++	const Point from = { (w & 4095) / 4.f, ((w >> 12) & 4095) / 4.f };
++
++	int turn = (rel - thing->WoundRot[i]) & 255;
++	if (turn > 127) turn -= 256;
++	const float facing = float(std::cos(turn * (2 * M_PI / 256)));
++	if (facing < 0.3f) return false;	// the far side of the body
++
++	auto srcTex = TexMan.GetGameTexture(thing->WoundTex[i], false);
++	const Art* source = GetArt(srcTex);
++	if (!source) return false;
++
++	const bool wasFlipped = !!(w & WOUND_FLIPPED);
++	// matching art only makes sense between drawings seen from the same side, mirrored alike
++	const bool sameView = std::abs(turn) <= 16 && wasFlipped == flip;
++	if (sameView && srcTex == base) { out = from; return true; }
++
++	if (sameView)
++	{
++		const auto key = std::make_tuple(srcTex, base, w & 0x00ffffffu);
++		auto found = Mapped.find(key);
++		if (found != Mapped.end()) { out = found->second; return true; }
++		out = MapPoint(*source, dest, from);
++		if (Mapped.size() > 4096) Mapped.clear();
++		Mapped[key] = out;
++		return true;
++	}
++
++	// otherwise: keep the height, foreshorten the distance from the middle as seen on screen
++	const float across = (from.u - source->left) * facing * (wasFlipped == flip ? 1.f : -1.f);
++	out = { dest.left + across, dest.top - (source->top - from.v) };
++	return SnapOpaque(dest, out, 4);
++}
++
++//==========================================================================
++// The painted copy
++//==========================================================================
+ 
+ class FWoundedTexture : public FTexture
+ {
+ public:
+-	FGameTexture* Source = nullptr;		// the unwounded sprite; lives as long as the texture manager
+-	uint32_t Holes[MAX_WOUNDS] = {};
+-	int Count = 0;
++	FGameTexture* Source;	// the unwounded drawing; lives as long as the texture manager
++	std::vector<Hole> Holes;
+ 
+-	FWoundedTexture(FGameTexture* src, const uint32_t* holes, int count) : Source(src), Count(count)
++	FWoundedTexture(FGameTexture* src, const std::vector<Hole>& holes) : Source(src), Holes(holes)
+ 	{
+-		for (int i = 0; i < count; i++) Holes[i] = holes[i];
+ 		CopySize(src->GetTexture());
+ 		Masked = true;
+ 		bTranslucent = src->GetTexture()->GetTranslucency();
+@@ -41,67 +238,107 @@ public:
+ 		const int w = bmp.GetWidth(), h = bmp.GetHeight(), pitch = bmp.GetPitch();
+ 		uint8_t* px = bmp.GetPixels();
+ 		if (!px || w <= 0 || h <= 0) return bmp;
+-		for (int i = 0; i < Count; i++)
++
++		auto texel = [&](int x, int y) -> uint8_t*	// B, G, R, A; null outside the body
+ 		{
+-			const float cx = (WoundU(Holes[i]) + 0.5f) / 256.f * w;
+-			const float cy = (WoundV(Holes[i]) + 0.5f) / 256.f * h;
+-			const float r = float(WoundR(Holes[i]));
+-			const int x0 = std::max(0, int(cx - r - 2)), x1 = std::min(w - 1, int(cx + r + 2));
+-			const int y0 = std::max(0, int(cy - r - 2)), y1 = std::min(h - 1, int(cy + r + 2));
+-			for (int y = y0; y <= y1; y++)
+-			{
+-				for (int x = x0; x <= x1; x++)
++			if (x < 0 || y < 0 || x >= w || y >= h) return nullptr;
++			uint8_t* p = px + y * pitch + x * 4;
++			return p[3] ? p : nullptr;
++		};
++		auto tint = [](uint8_t* p, int b, int g, int r, int amount)
++		{
++			p[0] = uint8_t((p[0] * (256 - amount) + b * amount) >> 8);
++			p[1] = uint8_t((p[1] * (256 - amount) + g * amount) >> 8);
++			p[2] = uint8_t((p[2] * (256 - amount) + r * amount) >> 8);
++		};
++
++		// blood first, so that a later stain never paints over an earlier hole's rim
++		for (const Hole& hole : Holes)
++		{
++			const float cx = hole.X / 4.f, cy = hole.Y / 4.f, r = hole.R / 4.f;
++			const float stain = r + 2.2f;
++			for (int y = int(cy - stain) - 1; y <= int(cy + stain) + 1; y++)
++				for (int x = int(cx - stain) - 1; x <= int(cx + stain) + 1; x++)
+ 				{
+-					// ragged edge: the radius wobbles a little with the texel
+-					const float wob = 0.35f * float(((x * 7 + y * 13 + i * 5) & 3) - 1.5f);
+-					const float d = std::sqrt((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
+-					uint8_t* p = px + y * pitch + x * 4;		// B, G, R, A
+-					if (p[3] == 0) continue;
+-					if (d <= r + wob) p[0] = p[1] = p[2] = p[3] = 0;
+-					else if (d <= r + wob + 1.2f) { p[0] = p[0] * 3 / 10; p[1] = p[1] * 3 / 10; p[2] = p[2] * 3 / 10; }
++					const float d = std::hypot(x + 0.5f - cx, y + 0.5f - cy);
++					const int noise = (x * 37 + y * 101 + hole.X) & 7;
++					if (d > stain - noise * 0.2f) continue;
++					if (uint8_t* p = texel(x, y)) tint(p, 0, 0, 120, 150);
++				}
++			// a short drip below
++			const int length = int(r * 2.5f) + 1 + ((hole.X ^ hole.Y) & 3);
++			for (int k = 0; k <= length; k++)
++				if (uint8_t* p = texel(int(cx), int(cy + r) + k)) tint(p, 0, 0, 95, 200 - 120 * k / (length + 1));
++		}
++		for (const Hole& hole : Holes)
++		{
++			const float cx = hole.X / 4.f, cy = hole.Y / 4.f, r = hole.R / 4.f;
++			for (int y = int(cy - r) - 2; y <= int(cy + r) + 2; y++)
++				for (int x = int(cx - r) - 2; x <= int(cx + r) + 2; x++)
++				{
++					uint8_t* p = texel(x, y);
++					if (!p) continue;
++					const float wob = 0.35f * (((x * 7 + y * 13 + hole.Y) & 3) - 1.5f);
++					const float d = std::hypot(x + 0.5f - cx, y + 0.5f - cy);
++					if (d <= r * 0.75f + wob) p[0] = p[1] = p[2] = p[3] = 0;
++					else if (d <= r + wob + 0.9f) tint(p, 0, 0, 40, 215);
+ 				}
+-			}
+ 		}
+ 		return bmp;
+ 	}
+ };
+ 
+-struct WoundEntry
++struct Entry
+ {
+ 	FGameTexture* Base;
+-	FGameTexture* Wounded;		// owns the FWoundedTexture through its Base
+-	uint32_t Holes[MAX_WOUNDS];
+-	int Count;
++	FGameTexture* Wounded;	// owns its FWoundedTexture
++	std::vector<Hole> Holes;
+ 	uint64_t LastUsed;
+ };
+ 
+-std::vector<WoundEntry> Cache;
++std::vector<Entry> Cache;
+ const size_t MaxCache = 192;
+ const uint64_t StaleMs = 500;	// a sprite queued this frame must never lose its texture
++
++bool SameHoles(const std::vector<Hole>& a, const std::vector<Hole>& b)
++{
++	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
++		[](const Hole& x, const Hole& y) { return x.X == y.X && x.Y == y.Y && x.R == y.R; });
++}
++
++int Turn256(DAngle a) { return int(a.BAMs() >> 24); }
+ }
+ 
+-FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing)
++//==========================================================================
++
++FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle view, bool mirror)
+ {
+ 	if (!thing || !base || thing->WoundCount == 0) return base;
+-	const int count = std::min<int>(thing->WoundCount, MAX_WOUNDS);
+-	const uint64_t now = screen->FrameTime;
++	const Art* dest = GetArt(base);
++	if (!dest) return base;
+ 
+-	for (auto& e : Cache)
++	const int rel = Turn256(view);
++	const bool flip = mirror ^ !!(thing->renderflags & RF_XFLIP);
++	std::vector<Hole> holes;
++	for (int i = 0; i < std::min<int>(thing->WoundCount, MAX_WOUNDS); i++)
+ 	{
+-		if (e.Base != base || e.Count != count) continue;
+-		bool same = true;
+-		for (int i = 0; i < count && same; i++) same = e.Holes[i] == thing->Wounds[i];
+-		if (same) { e.LastUsed = now; return e.Wounded; }
++		Point p; float r;
++		if (!Place(thing, i, base, *dest, rel, flip, p, r)) continue;
++		holes.push_back({ int16_t(p.u * 4), int16_t(p.v * 4), int16_t(r * 4) });
+ 	}
++	if (holes.empty()) return base;
+ 
+-	WoundEntry* slot = nullptr;
++	const uint64_t now = screen->FrameTime;
++	for (auto& e : Cache)
++		if (e.Base == base && SameHoles(e.Holes, holes)) { e.LastUsed = now; return e.Wounded; }
++
++	Entry* slot = nullptr;
+ 	if (Cache.size() >= MaxCache)
+ 	{
+ 		for (auto& e : Cache)
+ 			if (now - e.LastUsed > StaleMs && (!slot || e.LastUsed < slot->LastUsed)) slot = &e;
+-		if (!slot) return base;		// everything in use this frame: draw the sprite whole
+-		delete slot->Wounded;		// frees its hardware texture and material
+-		slot->Wounded = nullptr;
++		if (!slot) return base;
++		delete slot->Wounded;	// frees its hardware texture and material
+ 	}
+ 	else
+ 	{
+@@ -109,14 +346,9 @@ FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing)
+ 		slot = &Cache.back();
+ 	}
+ 
+-	auto wt = new FWoundedTexture(base, thing->Wounds, count);
+-	auto gt = MakeGameTexture(wt, "RSWound", ETextureType::Sprite);
++	auto gt = MakeGameTexture(new FWoundedTexture(base, holes), "RSWound", ETextureType::Sprite);
+ 	gt->CopySize(base);
+-	slot->Base = base;
+-	slot->Wounded = gt;
+-	slot->Count = count;
+-	for (int i = 0; i < count; i++) slot->Holes[i] = thing->Wounds[i];
+-	slot->LastUsed = now;
++	*slot = { base, gt, holes, now };
+ 	return gt;
+ }
+ 
+@@ -124,4 +356,93 @@ void HW_ClearWoundedTextures()
+ {
+ 	for (auto& e : Cache) delete e.Wounded;
+ 	Cache.clear();
++	Arts.clear();
++	Mapped.clear();
++}
++
++//==========================================================================
++// From a shot to a texel: the same billboard HWSprite::Process builds
++//==========================================================================
++
++bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir, int damage, AActor* shooter)
++{
++	if (!thing || thing->health <= 0 || (thing->flags & MF_NOBLOOD)) return false;
++	if (thing->picnum.isValid() || thing->sprite < 0 || thing->sprite >= int(sprites.Size())) return false;
++	if ((thing->renderflags & RF_SPRITETYPEMASK) != RF_FACESPRITE) return false;
++
++	// the bearing and the screen plane of whoever fired; without one, the shot's own direction
++	const DAngle shot = DVector2(dir.X, dir.Y).Angle();
++	const DAngle bearing = shooter ? DVector2(thing->X() - shooter->X(), thing->Y() - shooter->Y()).Angle() : shot;
++	const DAngle yaw = shooter ? shooter->Angles.Yaw : shot;
++
++	const DAngle sprangle = thing->GetSpriteAngle(bearing, 1.);
++	bool mirror = false;
++	const FTextureID patch = sprites[thing->sprite].GetSpriteFrame(thing->frame, -1, sprangle, &mirror, !!(thing->renderflags & RF_SPRITEFLIP));
++	if (!patch.isValid()) return false;
++	auto tex = TexMan.GetGameTexture(patch, false);
++	const Art* art = GetArt(tex);
++	if (!art) return false;
++
++	auto& spi = tex->GetSpritePositioning(1);
++	auto r = spi.GetSpriteRect();
++	const bool flip = mirror ^ !!(thing->renderflags & RF_XFLIP) ^ !!(thing->renderflags & RF_SPRITEFLIP);
++	float ul, ur;
++	if (flip) { r.left = -r.width - r.left; ul = spi.GetSpriteUL(); ur = spi.GetSpriteUR(); }
++	else { ul = spi.GetSpriteUR(); ur = spi.GetSpriteUL(); }
++	r.Scale(float(thing->Scale.X), float(thing->Scale.Y));
++	if (r.width <= 0 || r.height <= 0) return false;
++
++	const double nx = yaw.Cos(), ny = yaw.Sin();
++	const double along = dir.X * nx + dir.Y * ny;
++	if (std::abs(along) < 1e-4) return false;
++	const double ox = hitpos.X - thing->X(), oy = hitpos.Y - thing->Y();
++	const double t = -(ox * nx + oy * ny) / along;
++	const double across = (ox + dir.X * t) * ny - (oy + dir.Y * t) * nx;	// toward the screen's right
++	const double z = hitpos.Z + dir.Z * t;
++	const double top = thing->Z() - thing->Floorclip + thing->GetSpriteOffset(true) - r.top;
++
++	const float fx = float((across - r.left) / r.width), fy = float((top - z) / r.height);
++	const float u = ur + (ul - ur) * fx;
++	const float v = spi.GetSpriteVT() + (spi.GetSpriteVB() - spi.GetSpriteVT()) * fy;
++	const int borderX = (spi.spriteWidth - art->w) / 2, borderY = (spi.spriteHeight - art->h) / 2;
++	Point point = { u * spi.spriteWidth - borderX, v * spi.spriteHeight - borderY };
++	if (!SnapOpaque(*art, point, 2)) return false;
++
++	float radius = clamp(0.7f + damage / 14.f, 0.8f, 1.8f) * 1.4f;	// x1.4: the inner 3/4 is the hole
++	const int rel = Turn256(sprangle);
++
++	// a hit on a hole already there widens it instead of taking another place
++	int index = -1;
++	for (int i = 0; i < std::min<int>(thing->WoundCount, MAX_WOUNDS); i++)
++	{
++		Point p; float old;
++		if ((thing->Wounds[i] & WOUND_FRACTION) || !Place(thing, i, tex, *art, rel, flip, p, old)) continue;
++		if (std::hypot(p.u - point.u, p.v - point.v) >= (old + radius) * 0.7f) continue;
++		Point middle = { (p.u + point.u) * 0.5f, (p.v + point.v) * 0.5f };
++		if (!art->opaque(int(middle.u), int(middle.v))) continue;
++		point = middle;
++		radius = std::min(MaxRadius, std::sqrt(old * old + radius * radius));
++		index = i;
++		break;
++	}
++	if (index < 0)
++	{
++		if (thing->WoundCount >= MAX_WOUNDS)	// the oldest goes
++		{
++			for (int i = 1; i < MAX_WOUNDS; i++)
++			{
++				thing->Wounds[i - 1] = thing->Wounds[i];
++				thing->WoundTex[i - 1] = thing->WoundTex[i];
++				thing->WoundRot[i - 1] = thing->WoundRot[i];
++			}
++			thing->WoundCount = MAX_WOUNDS - 1;
++		}
++		index = thing->WoundCount++;
++	}
++
++	const uint32_t qu = uint32_t(clamp(int(point.u * 4), 0, 4095)), qv = uint32_t(clamp(int(point.v * 4), 0, 4095));
++	thing->Wounds[index] = qu | (qv << 12) | (uint32_t(clamp(int(radius * 4), 1, 63)) << 24) | (flip ? WOUND_FLIPPED : 0);
++	thing->WoundTex[index] = patch;
++	thing->WoundRot[index] = uint8_t(rel);
++	return true;
+ }
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.h b/src/rendering/hwrenderer/scene/hw_wounds.h
+index 4d18d09d1c..a3b5e15755 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.h
++++ b/src/rendering/hwrenderer/scene/hw_wounds.h
+@@ -1,11 +1,18 @@
+ #pragma once
+-// RS-GORE: bullet wounds punched into a living actor's sprite (after DERP's wounds.cpp).
+-// Part of the rs-gore fork of UZDoom 5.0.3. GPL-3.0. Idea and design after
++// RS-GORE: bullet wounds punched into a living actor's sprite.
++// Part of the rs-gore fork of UZDoom 5.0.3. GPL-3.0. Design and frame matching after
+ // DERP, the DOOM Engine Remaster Project - https://github.com/robongrui/derp
++#include "vectors.h"
++
+ class AActor;
+ class FGameTexture;
+ 
+-// Returns a copy of 'base' with the actor's wounds punched in, or 'base' itself when there are none
+-// (or when the cache is full). The result is owned by the cache: never delete it.
+-FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing);
++// Returns a copy of 'base' with the actor's wounds punched in, or 'base' itself when none of them shows.
++// 'view' is the bearing from the viewer to the actor's sprite angle, 'mirror' the frame's flip.
++// The result is owned by the cache: never delete it.
++FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle view, bool mirror);
+ void HW_ClearWoundedTextures();
++
++// Makes a wound where a shot (passing through 'hitpos' along 'dir') crosses the actor's sprite.
++// Returns false when it misses the drawing.
++bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir, int damage, AActor* shooter);
+diff --git a/src/scripting/vmthunks_actors.cpp b/src/scripting/vmthunks_actors.cpp
+index b3f36621a6..b4fc48aef4 100644
+--- a/src/scripting/vmthunks_actors.cpp
++++ b/src/scripting/vmthunks_actors.cpp
+@@ -22,6 +22,7 @@
+ ** taking such an argument needs to receive it as a naked int.
+ */
+ 
++#include "hwrenderer/scene/hw_wounds.h"	// RS-GORE
+ #include "vm.h"
+ #include "r_defs.h"
+ #include "g_levellocals.h"
+@@ -1732,13 +1733,19 @@ DEFINE_ACTION_FUNCTION_NATIVE(AActor, CopyBloodColor, CopyBloodColor)
+ static void AddWound(AActor* self, double u, double v, int radius)
+ {
+ 	if (!self) return;
+-	uint32_t w = uint32_t(clamp(int(u * 256.0), 0, 255)) | (uint32_t(clamp(int(v * 256.0), 0, 255)) << 8) | (uint32_t(clamp(radius, 1, 12)) << 16);
+-	if (self->WoundCount < MAX_WOUNDS) self->Wounds[self->WoundCount++] = w;
+-	else
++	// a "fractional" wound (bit 31): tied to no frame, see hw_wounds.cpp
++	uint32_t w = 0x80000000u | uint32_t(clamp(int(u * 4096.0), 0, 4095)) | (uint32_t(clamp(int(v * 4096.0), 0, 4095)) << 12) | (uint32_t(clamp(radius, 1, 12) * 4) << 24);
++	if (self->WoundCount >= MAX_WOUNDS)
+ 	{
+-		for (int i = 1; i < MAX_WOUNDS; i++) self->Wounds[i - 1] = self->Wounds[i];	// the oldest goes
+-		self->Wounds[MAX_WOUNDS - 1] = w;
++		for (int i = 1; i < MAX_WOUNDS; i++)	// the oldest goes
++		{
++			self->Wounds[i - 1] = self->Wounds[i];
++			self->WoundTex[i - 1] = self->WoundTex[i];
++			self->WoundRot[i - 1] = self->WoundRot[i];
++		}
++		self->WoundCount = MAX_WOUNDS - 1;
+ 	}
++	self->Wounds[self->WoundCount++] = w;
+ }
+ 
+ DEFINE_ACTION_FUNCTION_NATIVE(AActor, AddWound, AddWound)
+@@ -1763,6 +1770,20 @@ DEFINE_ACTION_FUNCTION_NATIVE(AActor, ClearWounds, ClearWounds)
+ 	return 0;
+ }
+ 
++DEFINE_ACTION_FUNCTION(AActor, AddHitWound)
++{
++	PARAM_SELF_PROLOGUE(AActor);
++	PARAM_FLOAT(x);
++	PARAM_FLOAT(y);
++	PARAM_FLOAT(z);
++	PARAM_FLOAT(dx);
++	PARAM_FLOAT(dy);
++	PARAM_FLOAT(dz);
++	PARAM_INT(damage);
++	PARAM_OBJECT(shooter, AActor);
++	ACTION_RETURN_BOOL(RS_AddHitWound(self, DVector3(x, y, z), DVector3(dx, dy, dz), damage, shooter));
++}
++
+ //=====================================================================================
+ //
+ // Inventory exports
+diff --git a/wadsrc/static/zscript/actors/actor.zs b/wadsrc/static/zscript/actors/actor.zs
+index 146a7ec320..8a670fd89c 100644
+--- a/wadsrc/static/zscript/actors/actor.zs
++++ b/wadsrc/static/zscript/actors/actor.zs
+@@ -1425,6 +1425,7 @@ class Actor : Thinker native
+ 	native void CopyBloodColor(readonly<Actor> other);
+ 	native void AddWound(double u, double v, int radius = 2);	// RS-GORE: punch a hole in the sprite (u, v: 0..1)
+ 	native void ClearWounds();
++	native bool AddHitWound(vector3 hitpos, vector3 dir, int damage, Actor shooter = null);	// RS-GORE: wound where a shot crosses the sprite
+ 
+ 	native void A_RearrangePointers(int newtarget, int newmaster = AAPTR_DEFAULT, int newtracer = AAPTR_DEFAULT, int flags=0);
+ 	native void A_TransferPointer(int ptr_source, int ptr_recipient, int sourcefield, int recipientfield=AAPTR_DEFAULT, int flags=0);
+-- 
+2.56.1.windows.2
+

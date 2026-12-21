@@ -1,0 +1,316 @@
+From 55beb76f4ab54b7a0e1f074a12baa3ce0c0b99f4 Mon Sep 17 00:00:00 2001
+From: claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 17:53:25 -0600
+Subject: [PATCH 01/12] rs-gore: heridas de bala en el sprite del actor (primer
+ parche)
+
+---
+ src/CMakeLists.txt                            |   1 +
+ src/common/textures/texturemanager.cpp        |   3 +
+ src/playsim/actor.h                           |   5 +
+ src/playsim/p_mobj.cpp                        |   2 +
+ src/rendering/hwrenderer/scene/hw_sprites.cpp |   2 +
+ src/rendering/hwrenderer/scene/hw_wounds.cpp  | 127 ++++++++++++++++++
+ src/rendering/hwrenderer/scene/hw_wounds.h    |  11 ++
+ src/scripting/vmthunks_actors.cpp             |  35 +++++
+ wadsrc/static/zscript/actors/actor.zs         |   2 +
+ 9 files changed, 188 insertions(+)
+ create mode 100644 src/rendering/hwrenderer/scene/hw_wounds.cpp
+ create mode 100644 src/rendering/hwrenderer/scene/hw_wounds.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 53beadc513..a7cd94e5a3 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -703,6 +703,7 @@ set( FASTMATH_SOURCES
+ 	rendering/hwrenderer/scene/hw_sky.cpp
+ 	rendering/hwrenderer/scene/hw_skyportal.cpp
+ 	rendering/hwrenderer/scene/hw_sprites.cpp
++	rendering/hwrenderer/scene/hw_wounds.cpp
+ 	rendering/hwrenderer/scene/hw_spritelight.cpp
+ 	rendering/hwrenderer/scene/hw_walls.cpp
+ 	rendering/hwrenderer/scene/hw_walls_vertex.cpp
+diff --git a/src/common/textures/texturemanager.cpp b/src/common/textures/texturemanager.cpp
+index 32b05e7920..6bf392c3af 100644
+--- a/src/common/textures/texturemanager.cpp
++++ b/src/common/textures/texturemanager.cpp
+@@ -75,8 +75,11 @@ FTextureManager::~FTextureManager ()
+ //
+ //==========================================================================
+ 
++void HW_ClearWoundedTextures();	// RS-GORE
++
+ void FTextureManager::DeleteAll()
+ {
++	HW_ClearWoundedTextures();
+ 	for (unsigned int i = 0; i < Textures.Size(); ++i)
+ 	{
+ 		delete Textures[i].Texture;
+diff --git a/src/playsim/actor.h b/src/playsim/actor.h
+index 470e90336e..4e0a0a358a 100644
+--- a/src/playsim/actor.h
++++ b/src/playsim/actor.h
+@@ -41,6 +41,8 @@
+ #include "portal.h"
+ #include "bonecomponents.h"
+ 
++#define MAX_WOUNDS 10	// RS-GORE: bullet wounds kept per actor (as in DERP)
++
+ struct subsector_t;
+ struct FBlockNode;
+ struct FPortalGroupArray;
+@@ -1159,6 +1161,9 @@ public:
+ 	uint8_t			fountaincolor;		// Split out of 'effect' to have easier access.
+ 	FRenderStyle	RenderStyle;		// Style to draw this actor with
+ 	FTextureID		picnum;				// Draw this instead of sprite if valid
++	// RS-GORE: bullet wounds punched into the sprite. Each: u (bits 0-7), v (8-15), radius in texels (16-23).
++	uint32_t		Wounds[MAX_WOUNDS] = {};
++	uint8_t			WoundCount = 0;
+ 	uint32_t			fillcolor;			// Color to draw when STYLE_Shaded
+ 	FTranslationID			Translation;
+ 
+diff --git a/src/playsim/p_mobj.cpp b/src/playsim/p_mobj.cpp
+index 356b1989a1..bc2630c421 100644
+--- a/src/playsim/p_mobj.cpp
++++ b/src/playsim/p_mobj.cpp
+@@ -222,6 +222,8 @@ void AActor::Serialize(FSerializer &arc)
+ 		A("renderflags", renderflags)
+ 		A("renderflags2", renderflags2)
+ 		A("picnum", picnum)
++		A("woundcount", WoundCount)
++		.Array("wounds", Wounds, MAX_WOUNDS)
+ 		A("floorpic", floorpic)
+ 		A("ceilingpic", ceilingpic)
+ 		A("tidtohate", TIDtoHate)
+diff --git a/src/rendering/hwrenderer/scene/hw_sprites.cpp b/src/rendering/hwrenderer/scene/hw_sprites.cpp
+index 912dd8269f..e026746fc3 100644
+--- a/src/rendering/hwrenderer/scene/hw_sprites.cpp
++++ b/src/rendering/hwrenderer/scene/hw_sprites.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include "hw_models.h"
+ #include "hwrenderer/scene/hw_drawstructs.h"
++#include "hwrenderer/scene/hw_wounds.h"
+ #include "hwrenderer/scene/hw_drawinfo.h"
+ #include "hwrenderer/scene/hw_fakeflat.h"
+ #include "hwrenderer/scene/hw_portal.h"
+@@ -1067,6 +1068,7 @@ void HWSprite::Process(HWDrawInfo *di, AActor* thing, sector_t * sector, area_t
+ 		}
+ 
+ 		texture = tex;
++		if (thing->WoundCount > 0 && !isSpriteShadow) texture = HW_GetWoundedTexture(tex, thing);	// RS-GORE
+ 		if (!texture || !texture->isValid())
+ 			return;
+ 
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+new file mode 100644
+index 0000000000..88ee820833
+--- /dev/null
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -0,0 +1,127 @@
++// RS-GORE: bullet wounds punched into a living actor's sprite (after DERP's wounds.cpp).
++// GPL-3.0. Design after DERP, https://github.com/robongrui/derp
++//
++// An actor keeps up to MAX_WOUNDS packed wounds (u, v in 0..255 over the sprite image, radius in texels).
++// At draw time the sprite's texture is replaced by a copy with those texels made transparent and a dark
++// rim round them. Copies are cached by (base texture, wounds), so actors with the same wounds share one.
++
++#include <vector>
++#include <cmath>
++#include "actor.h"
++#include "v_video.h"
++#include "textures.h"
++#include "gametexture.h"
++#include "bitmap.h"
++#include "hw_wounds.h"
++
++namespace
++{
++inline uint32_t WoundU(uint32_t w) { return w & 255; }
++inline uint32_t WoundV(uint32_t w) { return (w >> 8) & 255; }
++inline uint32_t WoundR(uint32_t w) { return (w >> 16) & 255; }
++
++class FWoundedTexture : public FTexture
++{
++public:
++	FGameTexture* Source = nullptr;		// the unwounded sprite; lives as long as the texture manager
++	uint32_t Holes[MAX_WOUNDS] = {};
++	int Count = 0;
++
++	FWoundedTexture(FGameTexture* src, const uint32_t* holes, int count) : Source(src), Count(count)
++	{
++		for (int i = 0; i < count; i++) Holes[i] = holes[i];
++		CopySize(src->GetTexture());
++		Masked = true;
++		bTranslucent = src->GetTexture()->GetTranslucency();
++	}
++
++	FBitmap GetBgraBitmap(const PalEntry* remap, int* trans) override
++	{
++		FBitmap bmp = Source->GetTexture()->GetBgraBitmap(remap, trans);	// same translation as the plain sprite
++		const int w = bmp.GetWidth(), h = bmp.GetHeight(), pitch = bmp.GetPitch();
++		uint8_t* px = bmp.GetPixels();
++		if (!px || w <= 0 || h <= 0) return bmp;
++		for (int i = 0; i < Count; i++)
++		{
++			const float cx = (WoundU(Holes[i]) + 0.5f) / 256.f * w;
++			const float cy = (WoundV(Holes[i]) + 0.5f) / 256.f * h;
++			const float r = float(WoundR(Holes[i]));
++			const int x0 = std::max(0, int(cx - r - 2)), x1 = std::min(w - 1, int(cx + r + 2));
++			const int y0 = std::max(0, int(cy - r - 2)), y1 = std::min(h - 1, int(cy + r + 2));
++			for (int y = y0; y <= y1; y++)
++			{
++				for (int x = x0; x <= x1; x++)
++				{
++					// ragged edge: the radius wobbles a little with the texel
++					const float wob = 0.35f * float(((x * 7 + y * 13 + i * 5) & 3) - 1.5f);
++					const float d = std::sqrt((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
++					uint8_t* p = px + y * pitch + x * 4;		// B, G, R, A
++					if (p[3] == 0) continue;
++					if (d <= r + wob) p[0] = p[1] = p[2] = p[3] = 0;
++					else if (d <= r + wob + 1.2f) { p[0] = p[0] * 3 / 10; p[1] = p[1] * 3 / 10; p[2] = p[2] * 3 / 10; }
++				}
++			}
++		}
++		return bmp;
++	}
++};
++
++struct WoundEntry
++{
++	FGameTexture* Base;
++	FGameTexture* Wounded;		// owns the FWoundedTexture through its Base
++	uint32_t Holes[MAX_WOUNDS];
++	int Count;
++	uint64_t LastUsed;
++};
++
++std::vector<WoundEntry> Cache;
++const size_t MaxCache = 192;
++const uint64_t StaleMs = 500;	// a sprite queued this frame must never lose its texture
++}
++
++FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing)
++{
++	if (!thing || !base || thing->WoundCount == 0) return base;
++	const int count = std::min<int>(thing->WoundCount, MAX_WOUNDS);
++	const uint64_t now = screen->FrameTime;
++
++	for (auto& e : Cache)
++	{
++		if (e.Base != base || e.Count != count) continue;
++		bool same = true;
++		for (int i = 0; i < count && same; i++) same = e.Holes[i] == thing->Wounds[i];
++		if (same) { e.LastUsed = now; return e.Wounded; }
++	}
++
++	WoundEntry* slot = nullptr;
++	if (Cache.size() >= MaxCache)
++	{
++		for (auto& e : Cache)
++			if (now - e.LastUsed > StaleMs && (!slot || e.LastUsed < slot->LastUsed)) slot = &e;
++		if (!slot) return base;		// everything in use this frame: draw the sprite whole
++		delete slot->Wounded;		// frees its hardware texture and material
++		slot->Wounded = nullptr;
++	}
++	else
++	{
++		Cache.emplace_back();
++		slot = &Cache.back();
++	}
++
++	auto wt = new FWoundedTexture(base, thing->Wounds, count);
++	auto gt = MakeGameTexture(wt, "RSWound", ETextureType::Sprite);
++	gt->CopySize(base);
++	slot->Base = base;
++	slot->Wounded = gt;
++	slot->Count = count;
++	for (int i = 0; i < count; i++) slot->Holes[i] = thing->Wounds[i];
++	slot->LastUsed = now;
++	return gt;
++}
++
++void HW_ClearWoundedTextures()
++{
++	for (auto& e : Cache) delete e.Wounded;
++	Cache.clear();
++}
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.h b/src/rendering/hwrenderer/scene/hw_wounds.h
+new file mode 100644
+index 0000000000..4d18d09d1c
+--- /dev/null
++++ b/src/rendering/hwrenderer/scene/hw_wounds.h
+@@ -0,0 +1,11 @@
++#pragma once
++// RS-GORE: bullet wounds punched into a living actor's sprite (after DERP's wounds.cpp).
++// Part of the rs-gore fork of UZDoom 5.0.3. GPL-3.0. Idea and design after
++// DERP, the DOOM Engine Remaster Project - https://github.com/robongrui/derp
++class AActor;
++class FGameTexture;
++
++// Returns a copy of 'base' with the actor's wounds punched in, or 'base' itself when there are none
++// (or when the cache is full). The result is owned by the cache: never delete it.
++FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing);
++void HW_ClearWoundedTextures();
+diff --git a/src/scripting/vmthunks_actors.cpp b/src/scripting/vmthunks_actors.cpp
+index 1dec2be2c2..b3f36621a6 100644
+--- a/src/scripting/vmthunks_actors.cpp
++++ b/src/scripting/vmthunks_actors.cpp
+@@ -1728,6 +1728,41 @@ DEFINE_ACTION_FUNCTION_NATIVE(AActor, CopyBloodColor, CopyBloodColor)
+ 	return 0;
+ }
+ 
++// RS-GORE: wounds punched into the sprite. u, v: 0..1 over the sprite image (u from the left, v from the top).
++static void AddWound(AActor* self, double u, double v, int radius)
++{
++	if (!self) return;
++	uint32_t w = uint32_t(clamp(int(u * 256.0), 0, 255)) | (uint32_t(clamp(int(v * 256.0), 0, 255)) << 8) | (uint32_t(clamp(radius, 1, 12)) << 16);
++	if (self->WoundCount < MAX_WOUNDS) self->Wounds[self->WoundCount++] = w;
++	else
++	{
++		for (int i = 1; i < MAX_WOUNDS; i++) self->Wounds[i - 1] = self->Wounds[i];	// the oldest goes
++		self->Wounds[MAX_WOUNDS - 1] = w;
++	}
++}
++
++DEFINE_ACTION_FUNCTION_NATIVE(AActor, AddWound, AddWound)
++{
++	PARAM_SELF_PROLOGUE(AActor);
++	PARAM_FLOAT(u);
++	PARAM_FLOAT(v);
++	PARAM_INT(radius);
++	AddWound(self, u, v, radius);
++	return 0;
++}
++
++static void ClearWounds(AActor* self)
++{
++	if (self) { self->WoundCount = 0; for (auto& w : self->Wounds) w = 0; }
++}
++
++DEFINE_ACTION_FUNCTION_NATIVE(AActor, ClearWounds, ClearWounds)
++{
++	PARAM_SELF_PROLOGUE(AActor);
++	ClearWounds(self);
++	return 0;
++}
++
+ //=====================================================================================
+ //
+ // Inventory exports
+diff --git a/wadsrc/static/zscript/actors/actor.zs b/wadsrc/static/zscript/actors/actor.zs
+index 44e8b51c07..146a7ec320 100644
+--- a/wadsrc/static/zscript/actors/actor.zs
++++ b/wadsrc/static/zscript/actors/actor.zs
+@@ -1423,6 +1423,8 @@ class Actor : Thinker native
+ 	native void A_SprayDecal(String name, double dist = 172, vector3 offset = (0, 0, 0), vector3 direction = (0, 0, 0), bool useBloodColor = false, color decalColor = 0, TranslationID translation = 0);
+ 	native void A_SetMugshotState(String name);
+ 	native void CopyBloodColor(readonly<Actor> other);
++	native void AddWound(double u, double v, int radius = 2);	// RS-GORE: punch a hole in the sprite (u, v: 0..1)
++	native void ClearWounds();
+ 
+ 	native void A_RearrangePointers(int newtarget, int newmaster = AAPTR_DEFAULT, int newtracer = AAPTR_DEFAULT, int flags=0);
+ 	native void A_TransferPointer(int ptr_source, int ptr_recipient, int sourcefield, int recipientfield=AAPTR_DEFAULT, int flags=0);
+-- 
+2.56.1.windows.2
+

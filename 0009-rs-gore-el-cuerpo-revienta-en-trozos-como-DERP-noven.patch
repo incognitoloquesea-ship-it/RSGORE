@@ -1,0 +1,470 @@
+From 83d94ab81c8e9ef5d51d24e73b10a3a9cbecdcd8 Mon Sep 17 00:00:00 2001
+From: c <a@b>
+Date: Sun, 20 Dec 2026 23:43:23 -0600
+Subject: [PATCH 09/12] rs-gore: el cuerpo revienta en trozos, como DERP
+ (noveno parche)
+
+---
+ src/playsim/actor.h                           |   2 +
+ src/playsim/p_interaction.cpp                 |   2 +
+ src/playsim/p_map.cpp                         |   1 +
+ src/playsim/p_mobj.cpp                        |   2 +
+ src/rendering/hwrenderer/scene/hw_wounds.cpp  | 290 +++++++++++++++++-
+ src/rendering/hwrenderer/scene/hw_wounds.h    |   6 +
+ wadsrc/static/zscript/actors/shared/debris.zs |  47 +++
+ 7 files changed, 349 insertions(+), 1 deletion(-)
+
+diff --git a/src/playsim/actor.h b/src/playsim/actor.h
+index 911a64f5f8..ea4bfa2d8b 100644
+--- a/src/playsim/actor.h
++++ b/src/playsim/actor.h
+@@ -1170,6 +1170,8 @@ public:
+ 	uint8_t			WoundPellets[MAX_WOUNDS] = {};	// pellets of one blast joined in it
+ 	uint8_t			WoundDepth[MAX_WOUNDS] = {};	// layers gone through, in halves
+ 	uint8_t			WoundCount = 0;
++	uint8_t			GoreTaken = 0;		// shots into the corpse, 10 each
++	int				GoreDeathTic = 0;	// map time it was killed
+ 	uint32_t			fillcolor;			// Color to draw when STYLE_Shaded
+ 	FTranslationID			Translation;
+ 
+diff --git a/src/playsim/p_interaction.cpp b/src/playsim/p_interaction.cpp
+index 95f5d74d44..44decabd09 100644
+--- a/src/playsim/p_interaction.cpp
++++ b/src/playsim/p_interaction.cpp
+@@ -19,6 +19,7 @@
+ */
+ 
+ // Data.
++#include "hwrenderer/scene/hw_wounds.h"	// RS-GORE
+ #include "doomdef.h"
+ #include "gstrings.h"
+ 
+@@ -1546,6 +1547,7 @@ static int DamageMobj (AActor *target, AActor *inflictor, AActor *source, int da
+ 			needevent = false;
+ 
+ 			target->CallDie (source, inflictor, flags, MeansOfDeath);
++			RS_GoreKill(target, inflictor, source, damage, flags);	// RS-GORE
+ 			return realdamage;
+ 		}
+ 	}
+diff --git a/src/playsim/p_map.cpp b/src/playsim/p_map.cpp
+index 1caa1f7cd9..84a6e2dcf3 100644
+--- a/src/playsim/p_map.cpp
++++ b/src/playsim/p_map.cpp
+@@ -6250,6 +6250,7 @@ int P_RadiusAttack(AActor *bombspot, AActor *bombsource, int bombdamage, double
+ 	}
+ 
+ 	P_GeometryRadiusAttack(bombspot, bombsource, bombdamage, bombdistance, bombmod, fulldamagedistance);
++	RS_GoreExplosion(bombspot, bombdamage);	// RS-GORE: corpses caught by the blast burst
+ 
+ 	TArray<AActor*> targets;
+ 	int count = 0;
+diff --git a/src/playsim/p_mobj.cpp b/src/playsim/p_mobj.cpp
+index 1da0988ea7..ac36a0c6af 100644
+--- a/src/playsim/p_mobj.cpp
++++ b/src/playsim/p_mobj.cpp
+@@ -223,6 +223,8 @@ void AActor::Serialize(FSerializer &arc)
+ 		A("renderflags2", renderflags2)
+ 		A("picnum", picnum)
+ 		A("woundcount", WoundCount)
++		A("goretaken", GoreTaken)
++		A("goredeathtic", GoreDeathTic)
+ 		.Array("wounds", Wounds, MAX_WOUNDS)
+ 		.Array("woundtex", WoundTex, MAX_WOUNDS)
+ 		.Array("woundrot", WoundRot, MAX_WOUNDS)
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.cpp b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+index 1eb4be935d..0bca688ce6 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.cpp
++++ b/src/rendering/hwrenderer/scene/hw_wounds.cpp
+@@ -27,6 +27,12 @@
+ #include "v_video.h"
+ #include "palettecontainer.h"
+ #include "g_levellocals.h"
++#include "actorinlines.h"
++#include "info.h"
++#include "c_cvars.h"
++#include "s_sound.h"
++#include "p_local.h"
++#include "d_player.h"
+ #include "hw_wounds.h"
+ #include "hw_skeleton.h"
+ #include "hw_bridge.h"
+@@ -655,8 +661,11 @@ FGameTexture* HW_GetWoundedTexture(FGameTexture* base, AActor* thing, DAngle vie
+ 	return gt;
+ }
+ 
++static void ClearChunkArt();
++
+ void HW_ClearWoundedTextures()
+ {
++	ClearChunkArt();
+ 	for (auto& e : Cache) delete e.Wounded;
+ 	Cache.clear();
+ 	Arts.clear();
+@@ -775,6 +784,8 @@ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir,
+ // Shots at the dead: corpses don't stop bullets, so they are looked for along the shot's way
+ //==========================================================================
+ 
++static void CorpseShot(AActor* corpse, AActor* shooter);
++
+ AActor* RS_ShootCorpses(AActor* shooter, const DVector3& start, const DVector3& dir, double reach, int damage, DVector3& hit)
+ {
+ 	if (!shooter) return nullptr;
+@@ -798,7 +809,284 @@ AActor* RS_ShootCorpses(AActor* shooter, const DVector3& start, const DVector3&
+ 	for (auto& f : found)
+ 	{
+ 		const DVector3 at = start + dir * f.first;
+-		if (RS_AddHitWound(f.second, at, dir, damage, shooter)) { hit = at; return f.second; }
++		if (RS_AddHitWound(f.second, at, dir, damage, shooter))
++		{
++			hit = at;
++			CorpseShot(f.second, shooter);
++			return f.second;
++		}
+ 	}
+ 	return nullptr;
+ }
++
++//==========================================================================
++// DERP's body burst (body_burst.cpp, burstCut in head_burst.cpp)
++//==========================================================================
++
++CVAR(Int, rs_gore_burst, 1, CVAR_ARCHIVE | CVAR_SERVERINFO)	// 0 off, 1 heavy blows, 2 every monster death (to test)
++
++namespace
++{
++// one chunk of a drawing: the texels of one piece, torn red along the cracks
++class FChunkTexture : public FTexture
++{
++public:
++	FGameTexture* Source;
++	int X0, Y0;
++	std::vector<uint8_t> Mask;	// 0 not mine, 1 skin, 2 the torn edge, 3 flesh just inside it
++	PalEntry Blood;
++
++	FChunkTexture(FGameTexture* src, int x0, int y0, int w, int h, std::vector<uint8_t>&& mask, PalEntry blood)
++		: Source(src), X0(x0), Y0(y0), Mask(std::move(mask)), Blood(blood)
++	{
++		Width = w;
++		Height = h;
++		Masked = true;
++		bTranslucent = false;
++	}
++
++	FBitmap GetBgraBitmap(const PalEntry* remap, int* trans) override
++	{
++		FBitmap from = Source->GetTexture()->GetBgraBitmap(remap, trans);	// the monster's translation
++		FBitmap bmp;
++		bmp.Create(Width, Height);
++		memset(bmp.GetPixels(), 0, size_t(bmp.GetPitch()) * Height);
++		const PalEntry edge = BloodShade(Blood, 0.2f), flesh = BloodShade(Blood, 0.45f);
++		for (int y = 0; y < Height; y++) for (int x = 0; x < Width; x++)
++		{
++			const uint8_t m = Mask[size_t(y) * Width + x];
++			if (!m || X0 + x >= from.GetWidth() || Y0 + y >= from.GetHeight()) continue;
++			const uint8_t* s = from.GetPixels() + (Y0 + y) * from.GetPitch() + (X0 + x) * 4;
++			uint8_t* d = bmp.GetPixels() + y * bmp.GetPitch() + x * 4;
++			if (!s[3]) continue;
++			memcpy(d, s, 4);
++			if (m > 1)
++			{
++				const PalEntry c = m == 2 ? edge : flesh;
++				const int k = m == 2 ? 256 : 150 + int(HashUnit(x, y, 77u) * 100);
++				d[0] = uint8_t((d[0] * (256 - k) + c.b * k) >> 8);
++				d[1] = uint8_t((d[1] * (256 - k) + c.g * k) >> 8);
++				d[2] = uint8_t((d[2] * (256 - k) + c.r * k) >> 8);
++			}
++		}
++		return bmp;
++	}
++};
++
++struct ChunkArt { FTextureID id; float x, z; int size; bool flies; };	// middle: right of the feet, over them
++
++std::map<std::tuple<FGameTexture*, bool, uint32_t, int>, std::vector<ChunkArt>> ChunkSets;
++int ChunkNumber = 0;
++
++const std::vector<ChunkArt>* ChunksOf(FGameTexture* base, const Art& art, bool flip, PalEntry blood, int variant)
++{
++	auto key = std::make_tuple(base, flip, blood.d, variant);
++	auto found = ChunkSets.find(key);
++	if (found != ChunkSets.end()) return &found->second;
++
++	struct Texel { int c, r, piece; };
++	std::vector<Texel> texels;
++	for (int r = 0; r < art.h; r++) for (int c = 0; c < art.w; c++) if (art.opaque(c, r)) texels.push_back({ c, r, 0 });
++	if (texels.size() < 16) return nullptr;
++
++	// uneven pieces: each seed with a weight, the distance to each wobbled per texel
++	const int count = clamp(6 + int(texels.size() / 150), 6, 28);
++	uint32_t seed = Hash32(uint32_t(texels.size()) * 2654435761u + variant * 40503u + 1u);
++	auto rnd = [&] { seed = Hash32(seed + 0x9e3779b9u); return float(seed >> 8) / 16777216.f; };
++	std::vector<std::pair<int, int>> at(count);
++	std::vector<float> weight(count);
++	for (int k = 0; k < count; k++)
++	{
++		const Texel& t = texels[size_t(rnd() * texels.size()) % texels.size()];
++		at[k] = { t.c, t.r };
++		weight[k] = 0.6f + 0.8f * rnd();
++	}
++	std::vector<int> pieceAt(size_t(art.w) * art.h, -1), size(count, 0);
++	for (auto& t : texels)
++	{
++		float best = 1e9f;
++		for (int k = 0; k < count; k++)
++		{
++			const float d = std::hypot(float(t.c - at[k].first), float(t.r - at[k].second)) / weight[k]
++				+ 1.6f * HashUnit(t.c * 31 + k, t.r, seed);
++			if (d < best) { best = d; t.piece = k; }
++		}
++		pieceAt[size_t(t.r) * art.w + t.c] = t.piece;
++		size[t.piece]++;
++	}
++	// the biggest two to six (none under 24 texels) stay where they land
++	std::vector<int> order(count);
++	for (int k = 0; k < count; k++) order[k] = k;
++	std::sort(order.begin(), order.end(), [&](int a, int b) { return size[a] > size[b]; });
++	const int flying = clamp(int(texels.size() / 500) + 2, 2, 6);
++	std::vector<bool> flies(count, false);
++	for (int n = 0; n < flying && n < count; n++) if (size[order[n]] >= 24) flies[order[n]] = true;
++
++	auto cracked = [&](int c, int r, int k) {
++		if (c < 0 || r < 0 || c >= art.w || r >= art.h) return false;
++		const int other = pieceAt[size_t(r) * art.w + c];
++		return other >= 0 && other != k;
++	};
++
++	std::vector<ChunkArt>& set = ChunkSets[key];
++	for (int k = 0; k < count; k++)
++	{
++		if (!size[k]) continue;
++		int x0 = art.w, y0 = art.h, x1 = 0, y1 = 0;
++		double sc = 0, sr = 0;
++		for (auto& t : texels) if (t.piece == k)
++		{
++			x0 = std::min(x0, t.c); x1 = std::max(x1, t.c);
++			y0 = std::min(y0, t.r); y1 = std::max(y1, t.r);
++			sc += t.c + 0.5; sr += t.r + 0.5;
++		}
++		const int w = x1 - x0 + 1, h = y1 - y0 + 1;
++		std::vector<uint8_t> mask(size_t(w) * h, 0);
++		for (auto& t : texels) if (t.piece == k)
++		{
++			uint8_t m = 1;
++			if (cracked(t.c - 1, t.r, k) || cracked(t.c + 1, t.r, k) || cracked(t.c, t.r - 1, k) || cracked(t.c, t.r + 1, k)) m = 2;
++			else if (cracked(t.c - 2, t.r, k) || cracked(t.c + 2, t.r, k) || cracked(t.c, t.r - 2, k) || cracked(t.c, t.r + 2, k)) m = 3;
++			mask[size_t(t.r - y0) * w + (t.c - x0)] = m;
++		}
++		char name[24];
++		snprintf(name, sizeof(name), "RSGC%05d", ++ChunkNumber);
++		auto gt = MakeGameTexture(new FChunkTexture(base, x0, y0, w, h, std::move(mask), blood), name, ETextureType::Sprite);
++		gt->SetOffsets(w / 2, h);	// stands on its lower edge
++		gt->SetDisplaySize(w / base->GetScaleX(), h / base->GetScaleY());
++		const FTextureID id = TexMan.AddGameTexture(gt);
++		float x = float(sc / size[k]) - art.left;
++		if (flip) x = art.w - float(sc / size[k]) - art.left;
++		set.push_back({ id, x, float(art.top - sr / size[k]), size[k], flies[k] });
++	}
++	return &set;
++}
++
++uint32_t BloodColour(AActor* thing) { return thing->BloodColor.d; }
++
++bool Burst(AActor* thing, AActor* from, float blow)
++{
++	if (!thing || (thing->renderflags & RF_INVISIBLE) || thing->picnum.isValid()) return false;
++	PClassActor* cls = PClass::FindActor("RSGoreChunk");
++	if (!cls) return false;	// the engine's pk3 is older than the exe
++
++	// DERP bursts the pain drawing, not whatever frame it died on
++	FState* state = thing->FindState(NAME_Pain);
++	if (!state || state->sprite <= 0) state = thing->SpawnState;
++	if (!state || state->sprite <= 0 || state->sprite >= int(sprites.Size())) return false;
++
++	const DAngle bearing = from && from != thing ? DVector2(thing->X() - from->X(), thing->Y() - from->Y()).Angle()
++		: thing->Angles.Yaw + DAngle::fromDeg(180.);
++	bool mirror = false;
++	const DAngle sprangle = thing->GetSpriteAngle(bearing, 1.);
++	const FTextureID patch = sprites[state->sprite].GetSpriteFrame(state->GetFrame(), -1, sprangle, &mirror, !!(thing->renderflags & RF_SPRITEFLIP));
++	if (!patch.isValid()) return false;
++	auto base = TexMan.GetGameTexture(patch, false);
++	const Art* art = GetArt(base);
++	if (!art) return false;
++
++	const int time = thing->Level->maptime;
++	const uint32_t hash = Hash32(uint32_t(int(thing->X() * 16)) * 73856093u ^ uint32_t(int(thing->Y() * 16)) * 19349663u ^ uint32_t(time));
++	const bool flip = mirror ^ !!(thing->renderflags & RF_XFLIP);
++	const std::vector<ChunkArt>* set = ChunksOf(base, *art, flip, BloodColour(thing), int(hash % 3));
++	if (!set) return false;
++
++	uint32_t seed = hash;
++	auto rnd = [&] { seed = Hash32(seed + 0x9e3779b9u); return float(seed >> 8) / 16777216.f; };
++	const double sx = bearing.Cos(), sy = bearing.Sin();	// the shot's way
++	const double rx = sy, ry = -sx;						// its right
++	const double scale = thing->Scale.X, tall = thing->Scale.Y;
++	double reach = 1, middle = 0;
++	for (auto& c : *set) middle += c.z / set->size();
++	for (auto& c : *set) reach = std::max(reach, std::hypot(double(c.x), c.z - middle));
++
++	for (auto& c : *set)
++	{
++		const double px = c.x * scale, pz = c.z * tall;
++		const DVector3 pos(thing->X() + rx * px, thing->Y() + ry * px, thing->Z() + std::max(0., pz - 4));
++		AActor* bit = Spawn(thing->Level, cls, pos, NO_REPLACE);
++		if (!bit) continue;
++		bit->picnum = c.id;
++		bit->Scale = thing->Scale;
++		bit->Translation = thing->Translation;
++		bit->BloodColor = thing->BloodColor;
++		bit->args[0] = c.flies ? 0 : 1;	// 1: a small bit, gone in a moment
++		// out from the middle, on along the shot, the upper ones a little higher
++		const double ox = c.x / reach, oz = (c.z - middle) / reach, depth = rnd() * 2 - 1;
++		double wx = sx * (0.6 + 0.6 * depth) + rx * ox * 2.2, wy = sy * (0.6 + 0.6 * depth) + ry * ox * 2.2;
++		const double wl = std::max(0.2, std::hypot(wx, wy));
++		const double speed = 4. * blow * (0.7 + 0.5 * rnd()) * clamp(8. / std::sqrt(double(c.size)), 0.6, 1.4);
++		bit->Vel = DVector3(wx / wl * speed, wy / wl * speed, 2.5 * std::max(0.8, 1.5 + 2 * oz) * std::min(blow, 1.5f));
++	}
++
++	const DVector3 heart(thing->X(), thing->Y(), thing->Z() + std::max(8., middle * tall));
++	for (int i = 0; i < 8; i++)
++	{
++		const DAngle a = DAngle::fromDeg(i * 45. + rnd() * 30);
++		P_SpawnBlood(heart.plusZ(rnd() * 24 - 8), a, 40, thing);
++		P_TraceBleed(40, heart, thing, a, DAngle::fromDeg(rnd() * 70 - 10));
++	}
++	S_Sound(thing, CHAN_AUTO, 0, "misc/gibbed", 1, ATTN_NORM);
++
++	// nothing of the corpse is drawn after it, and there is nothing left to raise
++	thing->renderflags |= RF_INVISIBLE;
++	thing->flags &= ~MF_CORPSE;
++	thing->WoundCount = 0;
++
++	// a cap on the chunks lying around: the oldest go
++	std::vector<AActor*> lying;
++	auto it = thing->Level->GetThinkerIterator<AActor>(NAME_None);
++	while (AActor* other = it.Next()) if (other->GetClass() == cls && other->args[0] == 0) lying.push_back(other);
++	if (lying.size() > 64)
++	{
++		std::sort(lying.begin(), lying.end(), [](AActor* a, AActor* b) { return a->SpawnOrder < b->SpawnOrder; });
++		for (size_t i = 0; i < lying.size() - 64; i++) lying[i]->Destroy();
++	}
++	return true;
++}
++
++bool Gory(AActor* thing)
++{
++	return rs_gore_burst > 0 && thing && !thing->player && (thing->flags3 & MF3_ISMONSTER) && !(thing->flags & MF_NOBLOOD);
++}
++}
++
++static void ClearChunkArt() { ChunkSets.clear(); }
++
++void RS_GoreKill(AActor* thing, AActor* inflictor, AActor* source, int damage, int flags)
++{
++	if (!Gory(thing) || thing->health > 0) return;
++	thing->GoreDeathTic = thing->Level->maptime;
++	thing->GoreTaken = 0;
++	if (!(thing->flags & MF_CORPSE) || thing->DamageType == NAME_Ice) return;
++	const int health = std::max(1, thing->SpawnHealth());
++	// DERP's goreBurst for monsters without a rig: none has one here yet
++	if (rs_gore_burst < 2 && damage < 10000 && damage < std::max(health / 2, 80)) return;
++	const float blow = damage >= 10000 ? 2.f : clamp(0.8f + damage / (4.f * health), 1.f, 2.f);
++	AActor* from = (flags & DMG_EXPLOSION) && inflictor ? inflictor : source;
++	Burst(thing, from, blow);
++}
++
++void RS_GoreExplosion(AActor* spot, int damage)
++{
++	if (!spot || rs_gore_burst <= 0 || damage <= 0) return;
++	std::vector<std::pair<AActor*, int>> caught;
++	auto it = spot->Level->GetThinkerIterator<AActor>();
++	while (AActor* thing = it.Next())
++	{
++		if (!Gory(thing) || thing->health > 0 || !(thing->flags & MF_CORPSE) || thing->GoreDeathTic == spot->Level->maptime) continue;
++		const double dist = std::max(0., std::max(std::abs(thing->X() - spot->X()), std::abs(thing->Y() - spot->Y())) - thing->radius);
++		if (dist >= damage || std::abs(thing->Z() - spot->Z()) > 64 || damage - dist < std::min(thing->SpawnHealth(), 60)) continue;
++		if (!P_CheckSight(spot, thing, SF_IGNOREVISIBILITY | SF_IGNOREWATERBOUNDARY)) continue;
++		caught.push_back({ thing, int(damage - dist) });
++	}
++	for (auto& c : caught) Burst(c.first, spot, clamp(0.8f + c.second / 128.f, 1.f, 1.8f));
++}
++
++// DERP's goreShotTraced: a shot counts 10; the corpse bursts once they have done its health (30 to 80)
++static void CorpseShot(AActor* corpse, AActor* shooter)
++{
++	if (!Gory(corpse) || corpse->GoreDeathTic == corpse->Level->maptime) return;
++	corpse->GoreTaken = uint8_t(std::min(250, corpse->GoreTaken + 10));
++	if (corpse->GoreTaken >= clamp(corpse->SpawnHealth(), 30, 80)) Burst(corpse, shooter, 1.1f);
++}
+diff --git a/src/rendering/hwrenderer/scene/hw_wounds.h b/src/rendering/hwrenderer/scene/hw_wounds.h
+index 4af5385945..ad741c85bd 100644
+--- a/src/rendering/hwrenderer/scene/hw_wounds.h
++++ b/src/rendering/hwrenderer/scene/hw_wounds.h
+@@ -19,3 +19,9 @@ bool RS_AddHitWound(AActor* thing, const DVector3& hitpos, const DVector3& dir,
+ 
+ // Wounds the first corpse whose drawing the shot crosses within 'reach'; returns it and where.
+ AActor* RS_ShootCorpses(AActor* shooter, const DVector3& start, const DVector3& dir, double reach, int damage, DVector3& hit);
++
++// RS-GORE: DERP's body burst (body_burst.cpp): the drawing is cut into uneven chunks that fly apart.
++// After a kill: bursts the monster if the blow was heavy enough (cvar rs_gore_burst).
++void RS_GoreKill(AActor* thing, AActor* inflictor, AActor* source, int damage, int flags);
++// Before a blast hurts anything: corpses it catches burst.
++void RS_GoreExplosion(AActor* spot, int damage);
+diff --git a/wadsrc/static/zscript/actors/shared/debris.zs b/wadsrc/static/zscript/actors/shared/debris.zs
+index c0e6184ad0..671bd2aba7 100644
+--- a/wadsrc/static/zscript/actors/shared/debris.zs
++++ b/wadsrc/static/zscript/actors/shared/debris.zs
+@@ -390,3 +390,50 @@ class GlassJunk : Actor
+ 		Wait;
+ 	}
+ }
++
++// RS-GORE: a chunk of a burst body. The engine gives it its picture (picnum) and throws it.
++class RSGoreChunk : Actor
++{
++	Default
++	{
++		Radius 3;
++		Height 4;
++		Gravity 0.45;
++		Friction 0.8;
++		+NOBLOCKMAP
++		+DROPOFF
++		+NOTELEPORT
++		+NOBLOOD
++		+THRUACTORS
++		+DONTSPLASH
++	}
++
++	override void Tick()
++	{
++		Super.Tick();
++		if (bDestroyed || isFrozen()) return;
++		// the picture is made on the fly: a loaded game no longer has it
++		if (!picnum.IsValid()) { Destroy(); return; }
++		let life = GetAge();
++		if (life < 40 && (pos.z > floorz || Vel.XY.Length() > 1))
++		{
++			Color c = BloodColor;
++			if (c.r == 0 && c.g == 0 && c.b == 0) c = Color(255, 130, 0, 0);
++			A_SpawnParticle(c, 0, 14, 3, 0, 0, 0, 2, Vel.X * 0.3, Vel.Y * 0.3, Vel.Z * 0.3, 0, 0, -0.6);
++		}
++		// small bits dissolve at once, big chunks after half a minute
++		int from = args[0] ? 8 : 35 * 30;
++		if (life > from)
++		{
++			A_SetRenderStyle(alpha, STYLE_Translucent);
++			A_FadeOut(args[0] ? 0.15 : 0.02);
++		}
++	}
++
++	States
++	{
++	Spawn:
++		TNT1 A -1;
++		Stop;
++	}
++}
+-- 
+2.56.1.windows.2
+
